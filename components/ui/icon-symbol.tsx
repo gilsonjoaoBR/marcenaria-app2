@@ -21,6 +21,8 @@ const MAPPING = {
   'person.2.fill': 'groups',
   'shippingbox.fill': 'inventory-2',
   'paperplane.fill': 'send',
+  'eye.fill': 'visibility',
+  'eye.slash.fill': 'visibility-off',
   'chevron.left': 'chevron-left',
   'chevron.left.forwardslash.chevron.right': 'code',
   'chevron.right': 'chevron-right',

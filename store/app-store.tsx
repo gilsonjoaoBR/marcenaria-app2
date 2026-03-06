@@ -12,6 +12,7 @@ import type {
   Appointment,
   AppointmentStatus,
   Client,
+  InventorySession,
   Project,
   StockItem,
   StockMovement,
@@ -20,6 +21,7 @@ import type {
 
 type NewClientInput = Omit<Client, 'id' | 'createdAt' | 'updatedAt'>;
 type UpdateClientInput = Partial<Omit<Client, 'id' | 'createdAt' | 'updatedAt'>> & { id: string };
+type NewStockItemInput = Omit<StockItem, 'id' | 'createdAt' | 'updatedAt'>;
 
 type AppStoreValue = {
   clients: Client[];
@@ -27,6 +29,7 @@ type AppStoreValue = {
   appointments: Appointment[];
   stockItems: StockItem[];
   stockMovements: StockMovement[];
+  inventorySessions: InventorySession[];
   resetDemoData: () => void;
   upsertClient: (input: NewClientInput | UpdateClientInput) => void;
   deleteClient: (clientId: string) => void;
@@ -56,12 +59,17 @@ type AppStoreValue = {
   createBudgetFromAppointment: (input: { appointmentId: string; budgetAmountCents: number }) => void;
   updateProject: (projectId: string, nextData: Partial<Project>) => void;
   updateAppointmentStatus: (appointmentId: string, status: AppointmentStatus) => void;
+  deleteAppointment: (appointmentId: string) => void;
   applyStockMovement: (input: {
     itemId: string;
     type: StockMovementType;
     quantity: number;
     projectId?: string;
   }) => void;
+  addStockItem: (input: NewStockItemInput) => void;
+  createInventorySession: (input: { name: string; category: StockItem['category'] | 'todos' }) => string;
+  upsertInventoryCount: (input: { sessionId: string; itemId: string; countedQuantity: number }) => void;
+  finishInventorySession: (input: { sessionId: string; applyAdjustments: boolean }) => void;
 };
 
 const AppStoreContext = createContext<AppStoreValue | null>(null);
@@ -73,6 +81,7 @@ type PersistedState = {
   appointments: Appointment[];
   stockItems: StockItem[];
   stockMovements: StockMovement[];
+  inventorySessions: InventorySession[];
 };
 
 export function AppStoreProvider({ children }: { children: ReactNode }) {
@@ -81,6 +90,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
   const [appointments, setAppointments] = useState<Appointment[]>(appointmentsMock);
   const [stockItems, setStockItems] = useState<StockItem[]>(stockItemsMock);
   const [stockMovements, setStockMovements] = useState<StockMovement[]>(stockMovementsMock);
+  const [inventorySessions, setInventorySessions] = useState<InventorySession[]>([]);
   const [isHydrated, setIsHydrated] = useState(false);
 
   const resetDemoData = () => {
@@ -89,6 +99,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     setAppointments(appointmentsMock);
     setStockItems(stockItemsMock);
     setStockMovements(stockMovementsMock);
+    setInventorySessions([]);
   };
 
   useEffect(() => {
@@ -106,6 +117,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         if (parsed.appointments) setAppointments(parsed.appointments);
         if (parsed.stockItems) setStockItems(parsed.stockItems);
         if (parsed.stockMovements) setStockMovements(parsed.stockMovements);
+        if (parsed.inventorySessions) setInventorySessions(parsed.inventorySessions);
       } catch (error) {
         console.warn('Falha ao carregar dados locais do app.', error);
       } finally {
@@ -131,6 +143,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           appointments,
           stockItems,
           stockMovements,
+          inventorySessions,
         };
         await AsyncStorage.setItem(APP_STORAGE_KEY, JSON.stringify(payload));
       } catch (error) {
@@ -139,7 +152,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     };
 
     persistStore();
-  }, [appointments, clients, isHydrated, projects, stockItems, stockMovements]);
+  }, [appointments, clients, inventorySessions, isHydrated, projects, stockItems, stockMovements]);
 
   const upsertClient = (input: NewClientInput | UpdateClientInput) => {
     const now = new Date().toISOString();
@@ -333,6 +346,10 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  const deleteAppointment = (appointmentId: string) => {
+    setAppointments((current) => current.filter((item) => item.id !== appointmentId));
+  };
+
   const applyStockMovement = (input: {
     itemId: string;
     type: StockMovementType;
@@ -372,6 +389,119 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     ]);
   };
 
+  const addStockItem = (input: NewStockItemInput) => {
+    const now = new Date().toISOString();
+    const newItem: StockItem = {
+      id: `stk-${Date.now()}`,
+      createdAt: now,
+      updatedAt: now,
+      ...input,
+    };
+    setStockItems((current) => [newItem, ...current]);
+  };
+
+  const createInventorySession = (input: { name: string; category: StockItem['category'] | 'todos' }) => {
+    const now = new Date().toISOString();
+    const id = `inv-${Date.now()}`;
+    const session: InventorySession = {
+      id,
+      name: input.name.trim() || 'Inventario',
+      category: input.category ?? 'todos',
+      status: 'em_andamento',
+      startedAt: now,
+      counts: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    setInventorySessions((current) => [session, ...current]);
+    return id;
+  };
+
+  const upsertInventoryCount = (input: { sessionId: string; itemId: string; countedQuantity: number }) => {
+    const now = new Date().toISOString();
+    setInventorySessions((current) =>
+      current.map((session) => {
+        if (session.id !== input.sessionId || session.status !== 'em_andamento') return session;
+        const stockItem = stockItems.find((item) => item.id === input.itemId);
+        if (!stockItem) return session;
+        const systemQuantity = stockItem.currentQuantity;
+        const difference = input.countedQuantity - systemQuantity;
+
+        const existing = session.counts.find((item) => item.itemId === input.itemId);
+        const nextCounts = existing
+          ? session.counts.map((item) =>
+              item.itemId === input.itemId
+                ? { ...item, countedQuantity: input.countedQuantity, systemQuantity, difference, updatedAt: now }
+                : item
+            )
+          : [
+              {
+                itemId: input.itemId,
+                countedQuantity: input.countedQuantity,
+                systemQuantity,
+                difference,
+                updatedAt: now,
+              },
+              ...session.counts,
+            ];
+
+        return {
+          ...session,
+          counts: nextCounts,
+          updatedAt: now,
+        };
+      })
+    );
+  };
+
+  const finishInventorySession = (input: { sessionId: string; applyAdjustments: boolean }) => {
+    const now = new Date().toISOString();
+    const session = inventorySessions.find((item) => item.id === input.sessionId);
+    if (!session || session.status === 'finalizado') return;
+
+    if (input.applyAdjustments) {
+      setStockItems((current) =>
+        current.map((item) => {
+          const counted = session.counts.find((count) => count.itemId === item.id);
+          if (!counted) return item;
+          return {
+            ...item,
+            currentQuantity: counted.countedQuantity,
+            updatedAt: now,
+          };
+        })
+      );
+
+      const adjustmentMovements = session.counts
+        .filter((count) => count.difference !== 0)
+        .map((count) => ({
+          id: `mov-inv-${Date.now()}-${count.itemId}`,
+          itemId: count.itemId,
+          type: 'ajuste' as StockMovementType,
+          quantity: Math.abs(count.difference),
+          occurredAt: now,
+          notes: `Ajuste por inventario (${count.difference > 0 ? '+' : '-'}${Math.abs(count.difference)})`,
+          createdAt: now,
+        }));
+      if (adjustmentMovements.length > 0) {
+        setStockMovements((current) => [...adjustmentMovements, ...current]);
+      }
+    }
+
+    setInventorySessions((current) =>
+      current.map((item) =>
+        item.id === input.sessionId
+          ? {
+              ...item,
+              status: 'finalizado',
+              finishedAt: now,
+              updatedAt: now,
+            }
+          : item
+      )
+    );
+  };
+
   const value = useMemo(
     () => ({
       clients,
@@ -379,6 +509,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       appointments,
       stockItems,
       stockMovements,
+      inventorySessions,
       resetDemoData,
       upsertClient,
       deleteClient,
@@ -387,9 +518,14 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       createBudgetFromAppointment,
       updateProject,
       updateAppointmentStatus,
+      deleteAppointment,
       applyStockMovement,
+      addStockItem,
+      createInventorySession,
+      upsertInventoryCount,
+      finishInventorySession,
     }),
-    [appointments, clients, projects, stockItems, stockMovements]
+    [appointments, clients, inventorySessions, projects, stockItems, stockMovements]
   );
 
   return <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>;

@@ -19,6 +19,24 @@ export default function RootLayout() {
         <Stack>
           <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
           <Stack.Screen
+            name="estoque/entrada"
+            options={{
+              headerShown: false,
+            }}
+          />
+          <Stack.Screen
+            name="estoque/saida"
+            options={{
+              headerShown: false,
+            }}
+          />
+          <Stack.Screen
+            name="estoque/inventario"
+            options={{
+              headerShown: false,
+            }}
+          />
+          <Stack.Screen
             name="meu-negocio"
             options={{
               headerShown: false,
