@@ -1,5 +1,6 @@
 import type {
   Appointment,
+  BudgetCatalogItem,
   Client,
   DashboardMetrics,
   Project,
@@ -132,6 +133,45 @@ export const stockMovementsMock: StockMovement[] = [
     notes: 'Consumo no projeto cozinha Beltrano',
     occurredAt: '2026-02-18T12:00:00.000Z',
     createdAt: '2026-02-18T12:00:00.000Z',
+  },
+];
+
+export const budgetCatalogItemsMock: BudgetCatalogItem[] = [
+  {
+    id: 'cat-001',
+    title: 'Projeto executivo sob medida',
+    type: 'servico',
+    defaultAmountCents: 18000,
+    notes: 'Levantamento, desenho e detalhamento tecnico.',
+    createdAt: '2026-02-01T08:00:00.000Z',
+    updatedAt: '2026-02-01T08:00:00.000Z',
+  },
+  {
+    id: 'cat-002',
+    title: 'Montagem e instalacao final',
+    type: 'servico',
+    defaultAmountCents: 22000,
+    notes: 'Equipe de montagem, alinhamento e regulagem.',
+    createdAt: '2026-02-01T08:00:00.000Z',
+    updatedAt: '2026-02-01T08:00:00.000Z',
+  },
+  {
+    id: 'cat-003',
+    title: 'Modulo aereo planejado',
+    type: 'produto',
+    defaultAmountCents: 48000,
+    notes: 'Estrutura sob medida com acabamento padrao.',
+    createdAt: '2026-02-01T08:00:00.000Z',
+    updatedAt: '2026-02-01T08:00:00.000Z',
+  },
+  {
+    id: 'cat-004',
+    title: 'Gabinete inferior planejado',
+    type: 'produto',
+    defaultAmountCents: 64000,
+    notes: 'Gabinete com ferragens e divisorias conforme projeto.',
+    createdAt: '2026-02-01T08:00:00.000Z',
+    updatedAt: '2026-02-01T08:00:00.000Z',
   },
 ];
 

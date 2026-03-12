@@ -3,14 +3,18 @@ import { createContext, ReactNode, useContext, useEffect, useMemo, useState } fr
 
 import {
   appointmentsMock,
+  budgetCatalogItemsMock,
   clientsMock,
   projectsMock,
   stockItemsMock,
   stockMovementsMock,
 } from '@/data/mock-data';
+import { buildProjectFromVisit } from '@/services/create-project-from-visit';
 import type {
   Appointment,
   AppointmentStatus,
+  BudgetApprovalChannel,
+  BudgetCatalogItem,
   Client,
   InventorySession,
   Project,
@@ -22,14 +26,19 @@ import type {
 type NewClientInput = Omit<Client, 'id' | 'createdAt' | 'updatedAt'>;
 type UpdateClientInput = Partial<Omit<Client, 'id' | 'createdAt' | 'updatedAt'>> & { id: string };
 type NewStockItemInput = Omit<StockItem, 'id' | 'createdAt' | 'updatedAt'>;
+type UpsertBudgetCatalogItemInput =
+  | Omit<BudgetCatalogItem, 'id' | 'createdAt' | 'updatedAt'>
+  | (Partial<Omit<BudgetCatalogItem, 'createdAt' | 'updatedAt'>> & { id: string });
 
 type AppStoreValue = {
   clients: Client[];
   projects: Project[];
   appointments: Appointment[];
+  budgetCatalogItems: BudgetCatalogItem[];
   stockItems: StockItem[];
   stockMovements: StockMovement[];
   inventorySessions: InventorySession[];
+  replaceStoreFromBackup: (input: PersistedState) => void;
   resetDemoData: () => void;
   upsertClient: (input: NewClientInput | UpdateClientInput) => void;
   deleteClient: (clientId: string) => void;
@@ -41,6 +50,7 @@ type AppStoreValue = {
     scheduledAt: string;
     durationMinutes: number;
     address: string;
+    environment?: string;
     contactName: string;
     contactPhone: string;
     notes?: string;
@@ -52,11 +62,37 @@ type AppStoreValue = {
     scheduledAt: string;
     durationMinutes: number;
     address: string;
+    environment?: string;
     contactName: string;
     contactPhone: string;
     notes?: string;
   }) => void;
-  createBudgetFromAppointment: (input: { appointmentId: string; budgetAmountCents: number }) => void;
+  createBudgetFromAppointment: (input: {
+    appointmentId: string;
+    budgetSubtotalCents?: number;
+    budgetAmountCents: number;
+    budgetItems?: Project['budgetItems'];
+    budgetDiscountCents?: number;
+    budgetDepositCents?: number;
+    budgetInstallmentCount?: number;
+    budgetTitle?: string;
+    budgetValidityDays?: number;
+    budgetPaymentTerms?: string;
+    budgetNotes?: string;
+  }) => void;
+  createProjectFromAppointment: (input: {
+    appointmentId: string;
+    projectName?: string;
+    initialStatus?: Project['status'];
+    currentStage?: string;
+    forceCreate?: boolean;
+  }) => { projectId: string; alreadyExisted: boolean } | null;
+  acceptProjectBudget: (input: {
+    projectId: string;
+    approvedByName?: string;
+    approvedChannel?: BudgetApprovalChannel;
+    approvalNotes?: string;
+  }) => void;
   updateProject: (projectId: string, nextData: Partial<Project>) => void;
   updateAppointmentStatus: (appointmentId: string, status: AppointmentStatus) => void;
   deleteAppointment: (appointmentId: string) => void;
@@ -67,6 +103,7 @@ type AppStoreValue = {
     projectId?: string;
   }) => void;
   addStockItem: (input: NewStockItemInput) => void;
+  upsertBudgetCatalogItem: (input: UpsertBudgetCatalogItemInput) => void;
   createInventorySession: (input: { name: string; category: StockItem['category'] | 'todos' }) => string;
   upsertInventoryCount: (input: { sessionId: string; itemId: string; countedQuantity: number }) => void;
   finishInventorySession: (input: { sessionId: string; applyAdjustments: boolean }) => void;
@@ -79,24 +116,115 @@ type PersistedState = {
   clients: Client[];
   projects: Project[];
   appointments: Appointment[];
+  budgetCatalogItems: BudgetCatalogItem[];
   stockItems: StockItem[];
   stockMovements: StockMovement[];
   inventorySessions: InventorySession[];
 };
 
+function addDaysIso(baseIso: string, days: number) {
+  const base = new Date(baseIso);
+  if (Number.isNaN(base.getTime())) return undefined;
+  const next = new Date(base);
+  next.setDate(next.getDate() + days);
+  return next.toISOString();
+}
+
+function getBudgetExpiresAt(baseIso: string, validityDays?: number) {
+  return addDaysIso(baseIso, Math.max(1, validityDays ?? 7));
+}
+
+function getAutoStepLabel(step: 'd1' | 'd3' | 'd7', origin: 'visita' | 'orcamento') {
+  const originLabel = origin === 'visita' ? 'visita' : 'orcamento';
+  if (step === 'd1') return `Follow-up ${originLabel} (D+1)`;
+  if (step === 'd3') return `Follow-up ${originLabel} (D+3)`;
+  return `Follow-up ${originLabel} (D+7)`;
+}
+
+function shouldPreserveManualFollowUp(client: Client) {
+  if (!client.nextActionAuto && client.nextActionAt) {
+    const timestamp = new Date(client.nextActionAt).getTime();
+    return Number.isFinite(timestamp) && timestamp > Date.now();
+  }
+  return false;
+}
+
+function applyAutoFollowUp(
+  client: Client,
+  input: { origin: 'visita' | 'orcamento'; anchorAt: string }
+): Client {
+  if (shouldPreserveManualFollowUp(client)) return client;
+
+  const initialStep: 'd1' | 'd3' = input.origin === 'visita' ? 'd1' : 'd3';
+  const days = initialStep === 'd1' ? 1 : 3;
+  const nextActionAt = addDaysIso(input.anchorAt, days);
+
+  return {
+    ...client,
+    lastContactAt: input.anchorAt,
+    nextActionAuto: true,
+    nextActionAutoStep: initialStep,
+    nextActionAutoAnchorAt: input.anchorAt,
+    nextAction: getAutoStepLabel(initialStep, input.origin),
+    nextActionAt,
+  };
+}
+
+function advanceAutoFollowUp(client: Client, nowIso = new Date().toISOString()): Client {
+  if (!client.nextActionAuto || !client.nextActionAutoStep || !client.nextActionAutoAnchorAt || !client.nextActionAt) {
+    return client;
+  }
+
+  const nowMs = new Date(nowIso).getTime();
+  const dueMs = new Date(client.nextActionAt).getTime();
+  if (!Number.isFinite(dueMs) || dueMs >= nowMs) return client;
+
+  if (client.nextActionAutoStep === 'd1') {
+    return {
+      ...client,
+      nextActionAutoStep: 'd3',
+      nextAction: getAutoStepLabel('d3', 'visita'),
+      nextActionAt: addDaysIso(client.nextActionAutoAnchorAt, 3),
+    };
+  }
+
+  if (client.nextActionAutoStep === 'd3') {
+    return {
+      ...client,
+      nextActionAutoStep: 'd7',
+      nextAction: getAutoStepLabel('d7', 'orcamento'),
+      nextActionAt: addDaysIso(client.nextActionAutoAnchorAt, 7),
+    };
+  }
+
+  return client;
+}
+
 export function AppStoreProvider({ children }: { children: ReactNode }) {
   const [clients, setClients] = useState<Client[]>(clientsMock);
   const [projects, setProjects] = useState<Project[]>(projectsMock);
   const [appointments, setAppointments] = useState<Appointment[]>(appointmentsMock);
+  const [budgetCatalogItems, setBudgetCatalogItems] = useState<BudgetCatalogItem[]>(budgetCatalogItemsMock);
   const [stockItems, setStockItems] = useState<StockItem[]>(stockItemsMock);
   const [stockMovements, setStockMovements] = useState<StockMovement[]>(stockMovementsMock);
   const [inventorySessions, setInventorySessions] = useState<InventorySession[]>([]);
   const [isHydrated, setIsHydrated] = useState(false);
 
+  const replaceStoreFromBackup = (input: PersistedState) => {
+    setClients(input.clients);
+    setProjects(input.projects);
+    setAppointments(input.appointments);
+    setBudgetCatalogItems(input.budgetCatalogItems);
+    setStockItems(input.stockItems);
+    setStockMovements(input.stockMovements);
+    setInventorySessions(input.inventorySessions);
+  };
+
   const resetDemoData = () => {
     setClients(clientsMock);
     setProjects(projectsMock);
     setAppointments(appointmentsMock);
+    setBudgetCatalogItems(budgetCatalogItemsMock);
     setStockItems(stockItemsMock);
     setStockMovements(stockMovementsMock);
     setInventorySessions([]);
@@ -115,6 +243,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
         if (parsed.clients) setClients(parsed.clients);
         if (parsed.projects) setProjects(parsed.projects);
         if (parsed.appointments) setAppointments(parsed.appointments);
+        if (parsed.budgetCatalogItems) setBudgetCatalogItems(parsed.budgetCatalogItems);
         if (parsed.stockItems) setStockItems(parsed.stockItems);
         if (parsed.stockMovements) setStockMovements(parsed.stockMovements);
         if (parsed.inventorySessions) setInventorySessions(parsed.inventorySessions);
@@ -141,6 +270,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
           clients,
           projects,
           appointments,
+          budgetCatalogItems,
           stockItems,
           stockMovements,
           inventorySessions,
@@ -152,7 +282,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     };
 
     persistStore();
-  }, [appointments, clients, inventorySessions, isHydrated, projects, stockItems, stockMovements]);
+  }, [appointments, budgetCatalogItems, clients, inventorySessions, isHydrated, projects, stockItems, stockMovements]);
 
   const upsertClient = (input: NewClientInput | UpdateClientInput) => {
     const now = new Date().toISOString();
@@ -203,6 +333,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     scheduledAt: string;
     durationMinutes: number;
     address: string;
+    environment?: string;
     contactName: string;
     contactPhone: string;
     notes?: string;
@@ -237,6 +368,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       scheduledAt: input.scheduledAt,
       durationMinutes: input.durationMinutes,
       address: input.address,
+      environment: input.environment,
       contactName: input.contactName,
       contactPhone: input.contactPhone,
       notes: input.notes,
@@ -254,6 +386,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     scheduledAt: string;
     durationMinutes: number;
     address: string;
+    environment?: string;
     contactName: string;
     contactPhone: string;
     notes?: string;
@@ -269,6 +402,7 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
               scheduledAt: input.scheduledAt,
               durationMinutes: input.durationMinutes,
               address: input.address,
+              environment: input.environment,
               contactName: input.contactName,
               contactPhone: input.contactPhone,
               notes: input.notes,
@@ -279,7 +413,19 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     );
   };
 
-  const createBudgetFromAppointment = (input: { appointmentId: string; budgetAmountCents: number }) => {
+  const createBudgetFromAppointment = (input: {
+    appointmentId: string;
+    budgetSubtotalCents?: number;
+    budgetAmountCents: number;
+    budgetItems?: Project['budgetItems'];
+    budgetDiscountCents?: number;
+    budgetDepositCents?: number;
+    budgetInstallmentCount?: number;
+    budgetTitle?: string;
+    budgetValidityDays?: number;
+    budgetPaymentTerms?: string;
+    budgetNotes?: string;
+  }) => {
     const now = new Date().toISOString();
     const appointment = appointments.find((item) => item.id === input.appointmentId);
     if (!appointment) return;
@@ -292,11 +438,34 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
                 ...item,
                 status: 'orcamento_enviado',
                 budgetStatus: 'enviado',
+                budgetTitle: input.budgetTitle?.trim() || item.budgetTitle || item.title,
+                budgetSubtotalCents: input.budgetSubtotalCents ?? item.budgetSubtotalCents ?? input.budgetAmountCents,
                 budgetAmountCents: input.budgetAmountCents,
+                budgetItems: input.budgetItems?.length ? input.budgetItems : item.budgetItems,
+                budgetDiscountCents: input.budgetDiscountCents ?? item.budgetDiscountCents,
+                budgetDepositCents: input.budgetDepositCents ?? item.budgetDepositCents,
+                budgetInstallmentCount: input.budgetInstallmentCount ?? item.budgetInstallmentCount,
+                budgetValidityDays: input.budgetValidityDays ?? item.budgetValidityDays ?? 7,
+                budgetPaymentTerms: input.budgetPaymentTerms?.trim() || item.budgetPaymentTerms,
+                budgetNotes: input.budgetNotes?.trim() || item.budgetNotes,
                 budgetSentAt: now,
+                budgetViewedAt: undefined,
+                budgetNegotiationAt: undefined,
+                budgetRejectedAt: undefined,
+                budgetExpiresAt: getBudgetExpiresAt(now, input.budgetValidityDays ?? item.budgetValidityDays ?? 7),
                 updatedAt: now,
               }
             : item
+        )
+      );
+      setClients((current) =>
+        current.map((client) =>
+          client.id === appointment.clientId
+            ? applyAutoFollowUp(client, {
+                origin: 'orcamento',
+                anchorAt: now,
+              })
+            : client
         )
       );
       return;
@@ -306,11 +475,27 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     const newProject: Project = {
       id: generatedProjectId,
       clientId: appointment.clientId,
-      title: `Projeto ${appointment.contactName}`,
+      title: input.budgetTitle?.trim() || `Projeto ${appointment.contactName}`,
       status: 'orcamento_enviado',
       budgetStatus: 'enviado',
+      budgetTitle: input.budgetTitle?.trim() || `Projeto ${appointment.contactName}`,
+      budgetSubtotalCents: input.budgetSubtotalCents ?? input.budgetAmountCents,
       budgetAmountCents: input.budgetAmountCents,
+      budgetItems: input.budgetItems?.length ? input.budgetItems : undefined,
+      budgetDiscountCents: input.budgetDiscountCents ?? undefined,
+      budgetDepositCents: input.budgetDepositCents ?? undefined,
+      budgetInstallmentCount: input.budgetInstallmentCount ?? undefined,
+      budgetValidityDays: input.budgetValidityDays ?? 7,
+      budgetPaymentTerms: input.budgetPaymentTerms?.trim() || undefined,
+      budgetNotes: input.budgetNotes?.trim() || undefined,
       budgetSentAt: now,
+      budgetViewedAt: undefined,
+      budgetNegotiationAt: undefined,
+      budgetRejectedAt: undefined,
+      budgetExpiresAt: getBudgetExpiresAt(now, input.budgetValidityDays ?? 7),
+      siteAddress: appointment.address,
+      environment: appointment.environment,
+      appointmentId: appointment.id,
       createdAt: now,
       updatedAt: now,
     };
@@ -319,6 +504,99 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     setAppointments((current) =>
       current.map((item) =>
         item.id === input.appointmentId ? { ...item, projectId: generatedProjectId, updatedAt: now } : item
+      )
+    );
+    setClients((current) =>
+      current.map((client) =>
+        client.id === appointment.clientId
+          ? applyAutoFollowUp(client, {
+              origin: 'orcamento',
+              anchorAt: now,
+            })
+          : client
+      )
+    );
+  };
+
+  const createProjectFromAppointment = (input: {
+    appointmentId: string;
+    projectName?: string;
+    initialStatus?: Project['status'];
+    currentStage?: string;
+    forceCreate?: boolean;
+  }) => {
+    const now = new Date().toISOString();
+    const appointment = appointments.find((item) => item.id === input.appointmentId);
+    if (!appointment) return null;
+
+    const existingProject = appointment.projectId
+      ? projects.find((item) => item.id === appointment.projectId)
+      : undefined;
+
+    if (existingProject && !input.forceCreate) {
+      return { projectId: existingProject.id, alreadyExisted: true };
+    }
+
+    const client = clients.find((item) => item.id === appointment.clientId);
+    if (!client) return null;
+
+    const { project, nextAppointmentProjectId } = buildProjectFromVisit({
+      appointment,
+      client,
+      projectName: input.projectName,
+      initialStatus: input.initialStatus,
+      currentStage: input.currentStage,
+    });
+
+    setProjects((current) => [project, ...current]);
+
+    setAppointments((current) =>
+      current.map((item) =>
+        item.id === input.appointmentId
+          ? {
+              ...item,
+              projectId: nextAppointmentProjectId,
+              updatedAt: now,
+            }
+          : item
+      )
+    );
+
+    return { projectId: nextAppointmentProjectId, alreadyExisted: false };
+  };
+
+  const acceptProjectBudget = (input: {
+    projectId: string;
+    approvedByName?: string;
+    approvedChannel?: BudgetApprovalChannel;
+    approvalNotes?: string;
+  }) => {
+    const now = new Date().toISOString();
+    setProjects((current) =>
+      current.map((item) =>
+        item.id === input.projectId
+          ? {
+              ...item,
+              budgetStatus: 'aprovado',
+              status: 'aprovado',
+              budgetApprovedAt: now,
+              budgetApprovedByName: input.approvedByName?.trim() || item.budgetApprovedByName,
+              budgetApprovedChannel: input.approvedChannel ?? item.budgetApprovedChannel,
+              budgetApprovalNotes: input.approvalNotes?.trim() || item.budgetApprovalNotes,
+              currentStageId: 'aprovacao',
+              currentStage: 'Aprovacao',
+              stageEntries: (item.stageEntries ?? []).map((stage) =>
+                stage.id === 'aprovacao'
+                  ? {
+                      ...stage,
+                      startedAt: stage.startedAt ?? now,
+                      completedAt: stage.completedAt ?? now,
+                    }
+                  : stage
+              ),
+              updatedAt: now,
+            }
+          : item
       )
     );
   };
@@ -341,6 +619,18 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
                 updatedAt: now,
               }
             : item
+        )
+      );
+    }
+    if (status === 'realizado' && appointment) {
+      setClients((current) =>
+        current.map((client) =>
+          client.id === appointment.clientId
+            ? applyAutoFollowUp(client, {
+                origin: 'visita',
+                anchorAt: now,
+              })
+            : client
         )
       );
     }
@@ -398,6 +688,32 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
       ...input,
     };
     setStockItems((current) => [newItem, ...current]);
+  };
+
+  const upsertBudgetCatalogItem = (input: UpsertBudgetCatalogItemInput) => {
+    const now = new Date().toISOString();
+    if ('id' in input) {
+      setBudgetCatalogItems((current) =>
+        current.map((item) =>
+          item.id === input.id
+            ? {
+                ...item,
+                ...input,
+                updatedAt: now,
+              }
+            : item
+        )
+      );
+      return;
+    }
+
+    const newItem: BudgetCatalogItem = {
+      id: `cat-${Date.now()}`,
+      createdAt: now,
+      updatedAt: now,
+      ...input,
+    };
+    setBudgetCatalogItems((current) => [newItem, ...current]);
   };
 
   const createInventorySession = (input: { name: string; category: StockItem['category'] | 'todos' }) => {
@@ -502,30 +818,59 @@ export function AppStoreProvider({ children }: { children: ReactNode }) {
     );
   };
 
+  useEffect(() => {
+    if (!isHydrated) return;
+    const nowIso = new Date().toISOString();
+    setClients((current) => current.map((client) => advanceAutoFollowUp(client, nowIso)));
+  }, [isHydrated]);
+
+  useEffect(() => {
+    if (!isHydrated) return;
+    const nowMs = Date.now();
+    setProjects((current) =>
+      current.map((project) => {
+        if (!project.budgetExpiresAt) return project;
+        if (!['enviado', 'visualizado', 'negociacao'].includes(project.budgetStatus)) return project;
+        const expiresMs = new Date(project.budgetExpiresAt).getTime();
+        if (!Number.isFinite(expiresMs) || expiresMs >= nowMs) return project;
+        return {
+          ...project,
+          budgetStatus: 'expirado',
+          updatedAt: new Date().toISOString(),
+        };
+      })
+    );
+  }, [isHydrated]);
+
   const value = useMemo(
     () => ({
       clients,
       projects,
       appointments,
+      budgetCatalogItems,
       stockItems,
       stockMovements,
       inventorySessions,
+      replaceStoreFromBackup,
       resetDemoData,
       upsertClient,
       deleteClient,
       createAppointment,
       updateAppointment,
       createBudgetFromAppointment,
+      createProjectFromAppointment,
+      acceptProjectBudget,
       updateProject,
       updateAppointmentStatus,
       deleteAppointment,
       applyStockMovement,
       addStockItem,
+      upsertBudgetCatalogItem,
       createInventorySession,
       upsertInventoryCount,
       finishInventorySession,
     }),
-    [appointments, clients, inventorySessions, projects, stockItems, stockMovements]
+    [appointments, budgetCatalogItems, clients, inventorySessions, projects, stockItems, stockMovements]
   );
 
   return <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>;

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
+import DateTimePicker, { type DateTimePickerEvent } from '@react-native-community/datetimepicker';
 import {
   Alert,
   Dimensions,
@@ -23,11 +24,30 @@ import { IconSymbol } from '@/components/ui/icon-symbol';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { AppMetrics, AppPalette, Shadows } from '@/constants/theme';
-import type { AppointmentStatus } from '@/types/business';
+import { buildBudgetPdfHtml } from '@/services/budget-pdf';
+import { loadBusinessProfile } from '@/services/business-profile';
+import { suggestBudgetCompositionByEnvironment, sumBudgetItems } from '@/services/budget-templates';
+import type {
+  AppointmentStatus,
+  BudgetCatalogItem,
+  BudgetLineItem,
+  ProjectStatus,
+} from '@/types/business';
 
 const statusLabel = {
   agendado: 'Agendado',
   realizado: 'Realizado',
+  cancelado: 'Cancelado',
+};
+
+const initialProjectStatusLabel: Record<ProjectStatus, string> = {
+  agendado: 'Agendado',
+  visitado: 'Em elaboracao',
+  orcamento_enviado: 'Orcamento enviado',
+  aguardando_aprovacao: 'Aguardando orcamento',
+  aprovado: 'Aprovado',
+  em_producao: 'Em producao',
+  entregue: 'Entregue',
   cancelado: 'Cancelado',
 };
 
@@ -40,6 +60,7 @@ type AppointmentForm = {
   time: string;
   durationMinutes: string;
   address: string;
+  environment: string;
   contactName: string;
   contactPhone: string;
   notes: string;
@@ -57,10 +78,36 @@ const EMPTY_FORM: AppointmentForm = {
   time: '',
   durationMinutes: '60',
   address: '',
+  environment: '',
   contactName: '',
   contactPhone: '',
   notes: '',
 };
+
+type ProjectFromVisitDraft = {
+  projectName: string;
+  initialStatus: ProjectStatus;
+  currentStage: string;
+};
+
+type BudgetDraft = {
+  title: string;
+  validityDays: string;
+  discount: string;
+  deposit: string;
+  installments: string;
+  paymentTerms: string;
+  notes: string;
+};
+
+type BudgetLineItemDraft = {
+  id: string;
+  description: string;
+  amount: string;
+};
+
+const INITIAL_PROJECT_STAGE = 'Visita/Medicao';
+const DEFAULT_BUDGET_VALIDITY_DAYS = '7';
 
 function formatDateTime(value: string) {
   return new Date(value).toLocaleString('pt-BR', {
@@ -84,6 +131,17 @@ function formatTimeOnly(value: string) {
   const hours = date.getHours().toString().padStart(2, '0');
   const minutes = date.getMinutes().toString().padStart(2, '0');
   return `${hours}:${minutes}`;
+}
+
+function buildDateFromForm(date: string, time: string) {
+  const parsed = parsePtBrDateTime(date.trim(), time.trim() || '09:00');
+  if (parsed) return new Date(parsed);
+
+  const fallback = new Date();
+  fallback.setSeconds(0, 0);
+  fallback.setMinutes(0);
+  if (!time.trim()) fallback.setHours(Math.max(fallback.getHours() + 1, 8));
+  return fallback;
 }
 
 function parsePtBrDateTime(date: string, time: string) {
@@ -136,15 +194,6 @@ function formatCurrencyFromCents(cents: number) {
   });
 }
 
-function escapeHtml(value: string) {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 function getStatusStyle(status: keyof typeof statusLabel) {
   if (status === 'realizado') return 'statusDone';
   if (status === 'cancelado') return 'statusCanceled';
@@ -169,29 +218,46 @@ export default function AgendaScreen() {
   const insets = useSafeAreaInsets();
   const {
     appointments,
+    budgetCatalogItems,
     clients,
     projects,
     updateAppointmentStatus,
     createAppointment,
     updateAppointment,
     createBudgetFromAppointment,
+    createProjectFromAppointment,
     deleteAppointment,
+    upsertBudgetCatalogItem,
   } = useAppStore();
   const [form, setForm] = useState<AppointmentForm>(EMPTY_FORM);
   const [budgetValuesByAppointment, setBudgetValuesByAppointment] = useState<Record<string, string>>(
     {}
   );
+  const [budgetDraftByAppointment, setBudgetDraftByAppointment] = useState<Record<string, BudgetDraft>>(
+    {}
+  );
+  const [budgetItemsByAppointment, setBudgetItemsByAppointment] = useState<
+    Record<string, BudgetLineItemDraft[]>
+  >({});
   const [isCreatingAppointment, setIsCreatingAppointment] = useState(false);
   const [editingAppointmentId, setEditingAppointmentId] = useState<string | null>(null);
   const [showClientsList, setShowClientsList] = useState(false);
+  const [showDatePicker, setShowDatePicker] = useState(false);
+  const [showTimePicker, setShowTimePicker] = useState(false);
   const [clientSearch, setClientSearch] = useState('');
   const [agendaSearch, setAgendaSearch] = useState('');
+  const [catalogSearchByAppointment, setCatalogSearchByAppointment] = useState<Record<string, string>>({});
+  const [showCatalogByAppointment, setShowCatalogByAppointment] = useState<Record<string, boolean>>({});
   const [appointmentQuickFilter, setAppointmentQuickFilter] =
     useState<AppointmentQuickFilter>('todos');
   const [expandedAppointmentId, setExpandedAppointmentId] = useState<string | null>(null);
   const [actionMenuAppointmentId, setActionMenuAppointmentId] = useState<string | null>(null);
   const [pdfLoadingAppointmentId, setPdfLoadingAppointmentId] = useState<string | null>(null);
   const [appointmentCardOffsets, setAppointmentCardOffsets] = useState<Record<string, number>>({});
+  const [projectDraftByAppointment, setProjectDraftByAppointment] = useState<
+    Record<string, ProjectFromVisitDraft>
+  >({});
+  const [projectConfirmAppointmentId, setProjectConfirmAppointmentId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: FeedbackType; message: string } | null>(null);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const scrollViewRef = useRef<ScrollView | null>(null);
@@ -199,10 +265,10 @@ export default function AgendaScreen() {
   const consumedClientParamRef = useRef<string | null>(null);
   const isEditingAppointment = Boolean(editingAppointmentId);
   const formMaxHeight = Math.max(
-    190,
+    260,
     Math.min(
-      520,
-      Dimensions.get('window').height - insets.top - insets.bottom - keyboardHeight - 170
+      620,
+      Dimensions.get('window').height - insets.top - insets.bottom - keyboardHeight - 120
     )
   );
 
@@ -287,6 +353,230 @@ export default function AgendaScreen() {
     setFeedback({ type: 'success', message });
   };
 
+  const getDefaultProjectNameFromAppointment = (appointmentId: string) => {
+    const appointment = appointments.find((item) => item.id === appointmentId);
+    if (!appointment) return 'Projeto';
+    const client = clients.find((item) => item.id === appointment.clientId);
+    const clientName = client?.fullName ?? appointment.contactName;
+    if (appointment.environment?.trim()) return `${appointment.environment.trim()} - ${clientName}`;
+    return `Projeto - ${clientName}`;
+  };
+
+  const getProjectDraft = (appointmentId: string): ProjectFromVisitDraft => {
+    return (
+      projectDraftByAppointment[appointmentId] ?? {
+        projectName: getDefaultProjectNameFromAppointment(appointmentId),
+        initialStatus: 'visitado',
+        currentStage: INITIAL_PROJECT_STAGE,
+      }
+    );
+  };
+
+  const updateProjectDraft = (
+    appointmentId: string,
+    patch: Partial<ProjectFromVisitDraft>
+  ) => {
+    setProjectDraftByAppointment((current) => ({
+      ...current,
+      [appointmentId]: {
+        ...getProjectDraft(appointmentId),
+        ...patch,
+      },
+    }));
+  };
+
+  const getDefaultBudgetTitle = (appointmentId: string) => {
+    const appointment = appointments.find((item) => item.id === appointmentId);
+    if (!appointment) return 'Projeto de marcenaria sob medida';
+    const client = clients.find((item) => item.id === appointment.clientId);
+    const clientName = client?.fullName ?? appointment.contactName;
+    if (appointment.environment?.trim()) {
+      return `${appointment.environment.trim()} - ${clientName}`;
+    }
+    return `Projeto - ${clientName}`;
+  };
+
+  const getBudgetDraft = (appointmentId: string): BudgetDraft => {
+    const appointment = appointments.find((item) => item.id === appointmentId);
+    const project = appointment?.projectId
+      ? projects.find((item) => item.id === appointment.projectId)
+      : undefined;
+
+    return (
+      budgetDraftByAppointment[appointmentId] ?? {
+        title: project?.budgetTitle?.trim() || getDefaultBudgetTitle(appointmentId),
+        validityDays: String(project?.budgetValidityDays ?? DEFAULT_BUDGET_VALIDITY_DAYS),
+        discount: project?.budgetDiscountCents ? formatCurrencyInput(String(project.budgetDiscountCents)) : '',
+        deposit: project?.budgetDepositCents ? formatCurrencyInput(String(project.budgetDepositCents)) : '',
+        installments: String(project?.budgetInstallmentCount ?? 1),
+        paymentTerms:
+          project?.budgetPaymentTerms?.trim() ||
+          '50% na aprovacao e 50% na entrega/instalacao.',
+        notes:
+          project?.budgetNotes?.trim() ||
+          appointment?.notes?.trim() ||
+          'Valores sujeitos a confirmacao final de medidas, ferragens e acabamento.',
+      }
+    );
+  };
+
+  const updateBudgetDraft = (appointmentId: string, patch: Partial<BudgetDraft>) => {
+    setBudgetDraftByAppointment((current) => ({
+      ...current,
+      [appointmentId]: {
+        ...getBudgetDraft(appointmentId),
+        ...patch,
+      },
+    }));
+  };
+
+  const getBudgetItems = (appointmentId: string): BudgetLineItemDraft[] => {
+    const appointment = appointments.find((item) => item.id === appointmentId);
+    const project = appointment?.projectId
+      ? projects.find((item) => item.id === appointment.projectId)
+      : undefined;
+
+    if (budgetItemsByAppointment[appointmentId]) {
+      return budgetItemsByAppointment[appointmentId];
+    }
+
+    if (project?.budgetItems?.length) {
+      return project.budgetItems.map((item) => ({
+        id: item.id,
+        description: item.description,
+        amount: formatCurrencyInput(String(item.amountCents)),
+      }));
+    }
+
+    return [];
+  };
+
+  const setBudgetItems = (appointmentId: string, items: BudgetLineItemDraft[]) => {
+    setBudgetItemsByAppointment((current) => ({
+      ...current,
+      [appointmentId]: items,
+    }));
+
+    const totalCents = items.reduce((total, item) => total + (parseBudgetToCents(item.amount) ?? 0), 0);
+    setBudgetValuesByAppointment((current) => ({
+      ...current,
+      [appointmentId]: totalCents > 0 ? formatCurrencyInput(String(totalCents)) : current[appointmentId] ?? '',
+    }));
+  };
+
+  const addBudgetItem = (appointmentId: string) => {
+    const currentItems = getBudgetItems(appointmentId);
+    setBudgetItems(appointmentId, [
+      ...currentItems,
+      {
+        id: `budget-item-${Date.now()}`,
+        description: '',
+        amount: '',
+      },
+    ]);
+  };
+
+  const updateBudgetItem = (
+    appointmentId: string,
+    itemId: string,
+    patch: Partial<BudgetLineItemDraft>
+  ) => {
+    const nextItems = getBudgetItems(appointmentId).map((item) =>
+      item.id === itemId ? { ...item, ...patch } : item
+    );
+    setBudgetItems(appointmentId, nextItems);
+  };
+
+  const removeBudgetItem = (appointmentId: string, itemId: string) => {
+    const nextItems = getBudgetItems(appointmentId).filter((item) => item.id !== itemId);
+    setBudgetItems(appointmentId, nextItems);
+  };
+
+  const getCatalogSearch = (appointmentId: string) => catalogSearchByAppointment[appointmentId] ?? '';
+
+  const getVisibleCatalogItems = (appointmentId: string) => {
+    const query = getCatalogSearch(appointmentId)
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .trim();
+
+    const base = [...budgetCatalogItems].sort(
+      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+
+    if (!query) return base;
+    return base.filter((item) =>
+      `${item.title} ${item.notes ?? ''} ${item.type}`
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .includes(query)
+    );
+  };
+
+  const addCatalogItemToBudget = (appointmentId: string, item: BudgetCatalogItem) => {
+    const currentItems = getBudgetItems(appointmentId);
+    setBudgetItems(appointmentId, [
+      ...currentItems,
+      {
+        id: `budget-item-${Date.now()}`,
+        description: item.title,
+        amount: formatCurrencyInput(String(item.defaultAmountCents)),
+      },
+    ]);
+  };
+
+  const saveBudgetItemToCatalog = (appointmentId: string, itemId: string) => {
+    const item = getBudgetItems(appointmentId).find((entry) => entry.id === itemId);
+    if (!item?.description.trim()) {
+      showError('Informe a descricao do item antes de salvar no catalogo.');
+      return;
+    }
+    const amountCents = parseBudgetToCents(item.amount);
+    if (!amountCents) {
+      showError('Informe um valor valido para salvar no catalogo.');
+      return;
+    }
+
+    upsertBudgetCatalogItem({
+      title: item.description.trim(),
+      type: 'servico',
+      defaultAmountCents: amountCents,
+      notes: 'Salvo a partir do orcamento',
+    });
+    showSuccess('Item salvo no catalogo.');
+  };
+
+  const mapBudgetItemsForStorage = (appointmentId: string): BudgetLineItem[] => {
+    return getBudgetItems(appointmentId)
+      .map((item) => ({
+        id: item.id,
+        description: item.description.trim(),
+        amountCents: parseBudgetToCents(item.amount) ?? 0,
+      }))
+      .filter((item) => item.description && item.amountCents > 0);
+  };
+
+  const applyBudgetTemplate = (appointmentId: string, environment?: string) => {
+    const template = suggestBudgetCompositionByEnvironment(environment);
+    if (!template) return;
+
+    updateBudgetDraft(appointmentId, { title: template.title });
+    setBudgetItems(
+      appointmentId,
+      template.items.map((item) => ({
+        id: item.id,
+        description: item.description,
+        amount: formatCurrencyInput(String(item.amountCents)),
+      }))
+    );
+    setBudgetValuesByAppointment((current) => ({
+      ...current,
+      [appointmentId]: formatCurrencyInput(String(sumBudgetItems(template.items))),
+    }));
+  };
+
   useEffect(() => {
     const clientIdParam = Array.isArray(params.clientId) ? params.clientId[0] : params.clientId;
     if (!clientIdParam || consumedClientParamRef.current === clientIdParam) return;
@@ -300,6 +590,7 @@ export default function AgendaScreen() {
       contactName: client.fullName,
       contactPhone: client.phone,
       address: client.address,
+      environment: '',
     });
     setIsCreatingAppointment(true);
     setEditingAppointmentId(null);
@@ -308,6 +599,14 @@ export default function AgendaScreen() {
     setFeedback(null);
     consumedClientParamRef.current = clientIdParam;
   }, [clients, params.clientId]);
+
+  useEffect(() => {
+    if (!feedback || feedback.type !== 'success') return;
+    const timer = setTimeout(() => {
+      setFeedback(null);
+    }, 2200);
+    return () => clearTimeout(timer);
+  }, [feedback]);
 
   useEffect(() => {
     const showSub = Keyboard.addListener('keyboardDidShow', (event) => {
@@ -347,6 +646,7 @@ export default function AgendaScreen() {
       time: formatTimeOnly(appointment.scheduledAt),
       durationMinutes: String(appointment.durationMinutes),
       address: appointment.address,
+      environment: appointment.environment ?? '',
       contactName: appointment.contactName,
       contactPhone: appointment.contactPhone,
       notes: appointment.notes ?? '',
@@ -418,6 +718,7 @@ export default function AgendaScreen() {
         scheduledAt,
         durationMinutes,
         address: form.address.trim(),
+        environment: form.environment.trim() || undefined,
         contactName: form.contactName.trim(),
         contactPhone: form.contactPhone.trim(),
         notes: form.notes.trim() || undefined,
@@ -435,6 +736,7 @@ export default function AgendaScreen() {
       scheduledAt,
       durationMinutes,
       address: form.address.trim(),
+      environment: form.environment.trim() || undefined,
       contactName: form.contactName.trim(),
       contactPhone: form.contactPhone.trim(),
       notes: form.notes.trim() || undefined,
@@ -446,6 +748,7 @@ export default function AgendaScreen() {
       contactName: clients.find((item) => item.id === current.clientId)?.fullName ?? '',
       contactPhone: clients.find((item) => item.id === current.clientId)?.phone ?? '',
       address: clients.find((item) => item.id === current.clientId)?.address ?? '',
+      environment: '',
     }));
     setShowClientsList(false);
     setClientSearch('');
@@ -462,7 +765,49 @@ export default function AgendaScreen() {
     return cents;
   };
 
-  const generateAndShareBudgetPdf = async (appointmentId: string, budgetAmountCents: number) => {
+  const parseValidityDays = (value: string) => {
+    const digits = value.replace(/\D/g, '');
+    if (!digits) return 7;
+    const parsed = Number(digits);
+    if (!Number.isFinite(parsed) || parsed <= 0) return 7;
+    return Math.min(parsed, 60);
+  };
+
+  const parseInstallmentCount = (value: string) => {
+    const digits = value.replace(/\D/g, '');
+    if (!digits) return 1;
+    const parsed = Number(digits);
+    if (!Number.isFinite(parsed) || parsed <= 1) return 1;
+    return Math.min(parsed, 24);
+  };
+
+  const getBudgetCommercialSummary = (appointmentId: string, draft: BudgetDraft) => {
+    const subtotalCents = parseBudgetToCents(budgetValuesByAppointment[appointmentId] ?? '') ?? 0;
+    const discountCents = parseBudgetToCents(draft.discount) ?? 0;
+    const depositCents = parseBudgetToCents(draft.deposit) ?? 0;
+    const installmentCount = parseInstallmentCount(draft.installments);
+    const finalAmountCents = Math.max(subtotalCents - discountCents, 0);
+    const safeDepositCents = Math.min(depositCents, finalAmountCents);
+    const remainingCents = Math.max(finalAmountCents - safeDepositCents, 0);
+    const installmentValueCents =
+      installmentCount > 1 ? Math.round(remainingCents / installmentCount) : remainingCents;
+
+    return {
+      subtotalCents,
+      discountCents,
+      depositCents: safeDepositCents,
+      installmentCount,
+      finalAmountCents,
+      remainingCents,
+      installmentValueCents,
+    };
+  };
+
+  const generateAndShareBudgetPdf = async (
+    appointmentId: string,
+    budgetAmountCents: number,
+    budgetDraft: BudgetDraft
+  ) => {
     const appointment = appointments.find((item) => item.id === appointmentId);
     if (!appointment) {
       showError('Agendamento nao encontrado para gerar PDF.');
@@ -474,45 +819,24 @@ export default function AgendaScreen() {
       ? projects.find((item) => item.id === appointment.projectId)
       : undefined;
 
-    const clientName = client?.fullName ?? appointment.contactName;
-    const projectName = project?.title ?? 'Sem projeto';
-    const budgetDate = formatDateOnly(new Date().toISOString());
-    const scheduledDate = formatDateTime(appointment.scheduledAt);
-    const budgetValue = formatCurrencyFromCents(budgetAmountCents);
-
-    const html = `
-      <html>
-        <head>
-          <meta charset="utf-8" />
-          <style>
-            body { font-family: Arial, sans-serif; padding: 24px; color: #0F172A; }
-            h1 { margin: 0 0 8px 0; }
-            .subtitle { margin: 0 0 16px 0; color: #334155; }
-            .card { border: 1px solid #CBD5E1; border-radius: 10px; padding: 16px; }
-            .row { margin-bottom: 10px; }
-            .label { font-weight: bold; color: #1E293B; }
-            .value { color: #0F172A; }
-            .total { margin-top: 14px; font-size: 20px; font-weight: bold; color: #0B3B6E; }
-            .footer { margin-top: 24px; font-size: 12px; color: #64748B; }
-          </style>
-        </head>
-        <body>
-          <h1>Orcamento</h1>
-          <p class="subtitle">Documento gerado pelo app de marcenaria</p>
-          <div class="card">
-            <div class="row"><span class="label">Cliente: </span><span class="value">${escapeHtml(clientName)}</span></div>
-            <div class="row"><span class="label">Projeto: </span><span class="value">${escapeHtml(projectName)}</span></div>
-            <div class="row"><span class="label">Contato: </span><span class="value">${escapeHtml(appointment.contactName)}</span></div>
-            <div class="row"><span class="label">Telefone: </span><span class="value">${escapeHtml(appointment.contactPhone)}</span></div>
-            <div class="row"><span class="label">Endereco: </span><span class="value">${escapeHtml(appointment.address)}</span></div>
-            <div class="row"><span class="label">Data da visita: </span><span class="value">${escapeHtml(scheduledDate)}</span></div>
-            <div class="row"><span class="label">Data do orcamento: </span><span class="value">${escapeHtml(budgetDate)}</span></div>
-            <div class="total">Valor total: ${escapeHtml(budgetValue)}</div>
-          </div>
-          <div class="footer">Validade sugerida: 7 dias corridos.</div>
-        </body>
-      </html>
-    `;
+    const businessProfile = await loadBusinessProfile();
+    const commercialSummary = getBudgetCommercialSummary(appointmentId, budgetDraft);
+    const html = buildBudgetPdfHtml({
+      appointment,
+      client,
+      project,
+      businessProfile,
+      budgetAmountCents: commercialSummary.finalAmountCents || budgetAmountCents,
+      budgetSubtotalCents: commercialSummary.subtotalCents || budgetAmountCents,
+      budgetItems: mapBudgetItemsForStorage(appointmentId),
+      budgetDiscountCents: commercialSummary.discountCents,
+      budgetDepositCents: commercialSummary.depositCents,
+      budgetInstallmentCount: commercialSummary.installmentCount,
+      budgetTitle: budgetDraft.title.trim() || getDefaultBudgetTitle(appointmentId),
+      budgetValidityDays: parseValidityDays(budgetDraft.validityDays),
+      budgetPaymentTerms: budgetDraft.paymentTerms.trim(),
+      budgetNotes: budgetDraft.notes.trim(),
+    });
 
     try {
       setPdfLoadingAppointmentId(appointmentId);
@@ -525,7 +849,7 @@ export default function AgendaScreen() {
 
       await Sharing.shareAsync(uri, {
         mimeType: 'application/pdf',
-        dialogTitle: `Orcamento - ${clientName}`,
+        dialogTitle: `Orcamento - ${client?.fullName ?? appointment.contactName}`,
       });
       showSuccess('PDF do orcamento pronto para envio.');
     } catch {
@@ -570,17 +894,105 @@ export default function AgendaScreen() {
     ]);
   };
 
+  const openProjectConfirmation = (appointmentId: string) => {
+    setProjectConfirmAppointmentId(appointmentId);
+    if (!projectDraftByAppointment[appointmentId]) {
+      setProjectDraftByAppointment((current) => ({
+        ...current,
+        [appointmentId]: getProjectDraft(appointmentId),
+      }));
+    }
+  };
+
+  const openExistingProject = (projectId: string) => {
+    router.push({
+      pathname: '/(tabs)/projetos',
+      params: { projectId },
+    });
+  };
+
+  const handleCreateProjectFromVisit = (appointmentId: string, forceCreate = false) => {
+    const draft = getProjectDraft(appointmentId);
+    const result = createProjectFromAppointment({
+      appointmentId,
+      projectName: draft.projectName,
+      initialStatus: draft.initialStatus,
+      currentStage: draft.currentStage,
+      forceCreate,
+    });
+
+    if (!result) {
+      showError('Nao foi possivel criar projeto para esta visita.');
+      return;
+    }
+
+    if (result.alreadyExisted && !forceCreate) {
+      showSuccess('Ja existe um projeto vinculado a esta visita.');
+      openExistingProject(result.projectId);
+      return;
+    }
+
+    setProjectConfirmAppointmentId(null);
+    showSuccess('Projeto criado a partir da visita.');
+    openExistingProject(result.projectId);
+  };
+
   const handleFormFieldFocus = () => {
+    if (keyboardHeight <= 0) return;
     setTimeout(() => {
       formScrollRef.current?.scrollToEnd({ animated: true });
-      scrollViewRef.current?.scrollTo({ y: 0, animated: true });
-    }, 220);
+    }, 180);
+  };
+
+  const openDatePicker = () => {
+    Keyboard.dismiss();
+    setShowDatePicker(true);
+  };
+
+  const openTimePicker = () => {
+    Keyboard.dismiss();
+    setShowTimePicker(true);
+  };
+
+  const handleDateChange = (event: DateTimePickerEvent, selectedDate?: Date) => {
+    setShowDatePicker(false);
+    if (event.type === 'dismissed' || !selectedDate) return;
+
+    const now = new Date();
+    const nextDate = new Date(selectedDate);
+    if (
+      nextDate.getFullYear() < now.getFullYear() ||
+      (nextDate.getFullYear() === now.getFullYear() && nextDate.getMonth() < now.getMonth()) ||
+      (nextDate.getFullYear() === now.getFullYear() &&
+        nextDate.getMonth() === now.getMonth() &&
+        nextDate.getDate() < now.getDate())
+    ) {
+      showError('Nao e permitido agendar em data passada.');
+      return;
+    }
+
+    setForm((current) => ({
+      ...current,
+      date: formatDateOnly(nextDate.toISOString()),
+    }));
+    setFeedback(null);
+  };
+
+  const handleTimeChange = (event: DateTimePickerEvent, selectedDate?: Date) => {
+    setShowTimePicker(false);
+    if (event.type === 'dismissed' || !selectedDate) return;
+
+    setForm((current) => ({
+      ...current,
+      time: formatTimeOnly(selectedDate.toISOString()),
+    }));
+    setFeedback(null);
   };
 
   return (
     <KeyboardAvoidingView
       style={styles.keyboardContainer}
-      behavior="padding"
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}>
       <SafeAreaView style={styles.safeArea} edges={['top', 'bottom']}>
       <ThemedView style={styles.container}>
@@ -673,7 +1085,11 @@ export default function AgendaScreen() {
         ) : null}
 
         {isCreatingAppointment ? (
-          <View style={styles.createModeWrapper}>
+          <View
+            style={[
+              styles.createModeWrapper,
+              keyboardHeight > 0 && styles.createModeWrapperKeyboard,
+            ]}>
           <ThemedView
             style={[
               styles.formCard,
@@ -749,9 +1165,11 @@ export default function AgendaScreen() {
                   style={[styles.formScroll, { maxHeight: formMaxHeight }]}
                 contentContainerStyle={[
                   styles.formScrollContent,
-                  { paddingBottom: insets.bottom + 24 + keyboardHeight },
+                  { paddingBottom: insets.bottom + 32 + Math.max(keyboardHeight * 0.15, 0) },
                 ]}
-                keyboardShouldPersistTaps="handled">
+                keyboardShouldPersistTaps="always"
+                keyboardDismissMode="interactive"
+                nestedScrollEnabled>
                 {filteredProjects.length ? (
                   <>
                     <ThemedText style={styles.fieldLabel}>Projeto (opcional)</ThemedText>
@@ -797,24 +1215,20 @@ export default function AgendaScreen() {
                 />
 
                 <View style={styles.inlineFields}>
-                  <TextInput
-                    value={form.date}
-                    onChangeText={(value) => updateField('date', value)}
-                    onFocus={handleFormFieldFocus}
-                    placeholder="Data (DD/MM/AAAA)"
-                    placeholderTextColor={AppPalette.inkMuted}
-                    keyboardType="number-pad"
-                    style={[styles.input, styles.inputHalf]}
-                  />
-                  <TextInput
-                    value={form.time}
-                    onChangeText={(value) => updateField('time', value)}
-                    onFocus={handleFormFieldFocus}
-                    placeholder="Hora (HH:MM)"
-                    placeholderTextColor={AppPalette.inkMuted}
-                    keyboardType="number-pad"
-                    style={[styles.input, styles.inputHalf]}
-                  />
+                  <Pressable
+                    style={[styles.input, styles.inputHalf, styles.inputSelector]}
+                    onPress={openDatePicker}>
+                    <ThemedText style={form.date ? styles.inputSelectorText : styles.inputPlaceholder}>
+                      {form.date || 'Selecionar data'}
+                    </ThemedText>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.input, styles.inputHalf, styles.inputSelector]}
+                    onPress={openTimePicker}>
+                    <ThemedText style={form.time ? styles.inputSelectorText : styles.inputPlaceholder}>
+                      {form.time || 'Selecionar hora'}
+                    </ThemedText>
+                  </Pressable>
                 </View>
 
                 <TextInput
@@ -831,6 +1245,14 @@ export default function AgendaScreen() {
                   onChangeText={(value) => updateField('address', value)}
                   onFocus={handleFormFieldFocus}
                   placeholder="Endereco"
+                  placeholderTextColor={AppPalette.inkMuted}
+                  style={styles.input}
+                />
+                <TextInput
+                  value={form.environment}
+                  onChangeText={(value) => updateField('environment', value)}
+                  onFocus={handleFormFieldFocus}
+                  placeholder="Ambiente (opcional)"
                   placeholderTextColor={AppPalette.inkMuted}
                   style={styles.input}
                 />
@@ -915,8 +1337,21 @@ export default function AgendaScreen() {
                 </ThemedView>
               ) : null}
 
-              {filteredAppointments.map((appointment) => (
+          {filteredAppointments.map((appointment) => (
                 <ThemedView key={appointment.id} style={styles.card} onLayout={handleAppointmentCardLayout(appointment.id)}>
+              {(() => {
+                const linkedProject = appointment.projectId
+                  ? projects.find((project) => project.id === appointment.projectId)
+                  : undefined;
+                const isProjectConfirmOpen = projectConfirmAppointmentId === appointment.id;
+                const draft = getProjectDraft(appointment.id);
+                const budgetDraft = getBudgetDraft(appointment.id);
+                const budgetItems = getBudgetItems(appointment.id);
+                const commercialSummary = getBudgetCommercialSummary(appointment.id, budgetDraft);
+                const visibleCatalogItems = getVisibleCatalogItems(appointment.id);
+                const isCatalogOpen = showCatalogByAppointment[appointment.id] ?? false;
+                return (
+                  <>
               <View style={styles.row}>
                 <Pressable
                   style={styles.appointmentNameArea}
@@ -959,7 +1394,94 @@ export default function AgendaScreen() {
                   ) : (
                     <>
                       <ThemedText style={styles.detailText}>{appointment.address}</ThemedText>
+                      {appointment.environment ? (
+                        <ThemedText style={styles.detailText}>Ambiente: {appointment.environment}</ThemedText>
+                      ) : null}
                       <ThemedText style={styles.detailText}>Telefone: {appointment.contactPhone}</ThemedText>
+                      {linkedProject ? (
+                        <View style={styles.infoBanner}>
+                          <ThemedText style={styles.infoBannerText}>Ja existe um projeto para esta visita.</ThemedText>
+                          <Pressable
+                            style={styles.inlineLinkButton}
+                            onPress={() => openExistingProject(linkedProject.id)}>
+                            <ThemedText style={styles.inlineLinkButtonText}>Abrir projeto</ThemedText>
+                          </Pressable>
+                        </View>
+                      ) : null}
+
+                      <Pressable
+                        style={styles.actionButton}
+                        onPress={() => openProjectConfirmation(appointment.id)}>
+                        <ThemedText style={styles.buttonTextDark}>Criar projeto desta visita</ThemedText>
+                      </Pressable>
+
+                      {isProjectConfirmOpen ? (
+                        <View style={styles.projectConfirmCard}>
+                          <ThemedText style={styles.formTitle}>Confirmar criacao de projeto</ThemedText>
+                          <ThemedText style={styles.detailText}>Cliente: {appointment.contactName}</ThemedText>
+                          <ThemedText style={styles.detailText}>
+                            Data/hora: {formatDateTime(appointment.scheduledAt)}
+                          </ThemedText>
+                          <ThemedText style={styles.detailText}>Local/obra: {appointment.address}</ThemedText>
+                          <ThemedText style={styles.detailText}>
+                            Ambiente: {appointment.environment?.trim() || 'Nao informado'}
+                          </ThemedText>
+                          <TextInput
+                            value={draft.projectName}
+                            onChangeText={(value) =>
+                              updateProjectDraft(appointment.id, { projectName: value })
+                            }
+                            placeholder="Nome do projeto"
+                            placeholderTextColor={AppPalette.inkMuted}
+                            style={styles.input}
+                          />
+                          <View style={styles.selectWrap}>
+                            {(['visitado', 'aguardando_aprovacao'] as ProjectStatus[]).map((status) => (
+                              <Pressable
+                                key={`${appointment.id}-${status}`}
+                                style={[
+                                  styles.selectButton,
+                                  draft.initialStatus === status && styles.selectButtonActive,
+                                ]}
+                                onPress={() =>
+                                  updateProjectDraft(appointment.id, { initialStatus: status })
+                                }>
+                                <ThemedText style={styles.buttonTextDark}>
+                                  {initialProjectStatusLabel[status]}
+                                </ThemedText>
+                              </Pressable>
+                            ))}
+                          </View>
+                          <TextInput
+                            value={draft.currentStage}
+                            onChangeText={(value) =>
+                              updateProjectDraft(appointment.id, { currentStage: value })
+                            }
+                            placeholder="Etapa inicial"
+                            placeholderTextColor={AppPalette.inkMuted}
+                            style={styles.input}
+                          />
+                          <View style={styles.actionsRow}>
+                            <Pressable
+                              style={styles.actionButton}
+                              onPress={() => setProjectConfirmAppointmentId(null)}>
+                              <ThemedText style={styles.buttonTextDark}>Cancelar</ThemedText>
+                            </Pressable>
+                            <Pressable
+                              style={styles.actionButton}
+                              onPress={() => handleCreateProjectFromVisit(appointment.id)}>
+                              <ThemedText style={styles.buttonTextDark}>Criar projeto</ThemedText>
+                            </Pressable>
+                            {linkedProject ? (
+                              <Pressable
+                                style={styles.actionButton}
+                                onPress={() => handleCreateProjectFromVisit(appointment.id, true)}>
+                                <ThemedText style={styles.buttonTextDark}>Criar mesmo assim</ThemedText>
+                              </Pressable>
+                            ) : null}
+                          </View>
+                        </View>
+                      ) : null}
 
                       <TextInput
                         value={budgetValuesByAppointment[appointment.id] ?? ''}
@@ -981,6 +1503,215 @@ export default function AgendaScreen() {
                         keyboardType="decimal-pad"
                         style={styles.input}
                       />
+                      <View style={styles.projectConfirmCard}>
+                        <ThemedText style={styles.formTitle}>Detalhes da proposta</ThemedText>
+                        <TextInput
+                          value={budgetDraft.title}
+                          onChangeText={(value) => updateBudgetDraft(appointment.id, { title: value })}
+                          placeholder="Titulo do orcamento"
+                          placeholderTextColor={AppPalette.inkMuted}
+                          style={styles.input}
+                        />
+                        <View style={styles.inlineFields}>
+                          <TextInput
+                            value={budgetDraft.validityDays}
+                            onChangeText={(value) =>
+                              updateBudgetDraft(appointment.id, {
+                                validityDays: value.replace(/\D/g, '').slice(0, 2),
+                              })
+                            }
+                            placeholder="Validade em dias"
+                            placeholderTextColor={AppPalette.inkMuted}
+                            keyboardType="number-pad"
+                            style={[styles.input, styles.inputHalf]}
+                          />
+                          <TextInput
+                            value={budgetDraft.paymentTerms}
+                            onChangeText={(value) =>
+                              updateBudgetDraft(appointment.id, { paymentTerms: value })
+                            }
+                            placeholder="Condicoes de pagamento"
+                            placeholderTextColor={AppPalette.inkMuted}
+                            style={[styles.input, styles.inputHalf]}
+                          />
+                        </View>
+                        <View style={styles.inlineFields}>
+                          <TextInput
+                            value={budgetDraft.discount}
+                            onChangeText={(value) =>
+                              updateBudgetDraft(appointment.id, { discount: formatCurrencyInput(value) })
+                            }
+                            placeholder="Desconto"
+                            placeholderTextColor={AppPalette.inkMuted}
+                            keyboardType="decimal-pad"
+                            style={[styles.input, styles.inputHalf]}
+                          />
+                          <TextInput
+                            value={budgetDraft.deposit}
+                            onChangeText={(value) =>
+                              updateBudgetDraft(appointment.id, { deposit: formatCurrencyInput(value) })
+                            }
+                            placeholder="Sinal"
+                            placeholderTextColor={AppPalette.inkMuted}
+                            keyboardType="decimal-pad"
+                            style={[styles.input, styles.inputHalf]}
+                          />
+                        </View>
+                        <TextInput
+                          value={budgetDraft.installments}
+                          onChangeText={(value) =>
+                            updateBudgetDraft(appointment.id, {
+                              installments: value.replace(/\D/g, '').slice(0, 2),
+                            })
+                          }
+                          placeholder="Quantidade de parcelas"
+                          placeholderTextColor={AppPalette.inkMuted}
+                          keyboardType="number-pad"
+                          style={styles.input}
+                        />
+                        <TextInput
+                          value={budgetDraft.notes}
+                          onChangeText={(value) => updateBudgetDraft(appointment.id, { notes: value })}
+                          placeholder="Observacoes da proposta"
+                          placeholderTextColor={AppPalette.inkMuted}
+                          style={[styles.input, styles.multilineInput]}
+                          multiline
+                        />
+                        <View style={styles.inlineActionRow}>
+                          <Pressable
+                            style={styles.ghostButton}
+                            onPress={() => applyBudgetTemplate(appointment.id, appointment.environment)}>
+                            <ThemedText style={styles.ghostButtonText}>Aplicar modelo do ambiente</ThemedText>
+                          </Pressable>
+                          <Pressable
+                            style={styles.ghostButton}
+                            onPress={() => addBudgetItem(appointment.id)}>
+                            <ThemedText style={styles.ghostButtonText}>Adicionar item</ThemedText>
+                          </Pressable>
+                          <Pressable
+                            style={styles.ghostButton}
+                            onPress={() =>
+                              setShowCatalogByAppointment((current) => ({
+                                ...current,
+                                [appointment.id]: !isCatalogOpen,
+                              }))
+                            }>
+                            <ThemedText style={styles.ghostButtonText}>
+                              {isCatalogOpen ? 'Fechar catalogo' : 'Usar catalogo'}
+                            </ThemedText>
+                          </Pressable>
+                        </View>
+                        {isCatalogOpen ? (
+                          <View style={styles.catalogWrap}>
+                            <TextInput
+                              value={getCatalogSearch(appointment.id)}
+                              onChangeText={(value) =>
+                                setCatalogSearchByAppointment((current) => ({
+                                  ...current,
+                                  [appointment.id]: value,
+                                }))
+                              }
+                              placeholder="Buscar produto/servico do catalogo"
+                              placeholderTextColor={AppPalette.inkMuted}
+                              style={styles.input}
+                            />
+                            <ScrollView nestedScrollEnabled style={styles.catalogScroll}>
+                              <View style={styles.catalogList}>
+                                {visibleCatalogItems.map((catalogItem) => (
+                                  <View key={catalogItem.id} style={styles.catalogItemCard}>
+                                    <View style={styles.catalogItemHeader}>
+                                      <ThemedText style={styles.fieldLabel}>{catalogItem.title}</ThemedText>
+                                      <ThemedText style={styles.helperText}>
+                                        {catalogItem.type === 'produto' ? 'Produto' : 'Servico'}
+                                      </ThemedText>
+                                    </View>
+                                    <ThemedText style={styles.helperText}>
+                                      {formatCurrencyFromCents(catalogItem.defaultAmountCents)}
+                                    </ThemedText>
+                                    {catalogItem.notes ? (
+                                      <ThemedText style={styles.helperText}>{catalogItem.notes}</ThemedText>
+                                    ) : null}
+                                    <Pressable
+                                      style={styles.ghostButton}
+                                      onPress={() => addCatalogItemToBudget(appointment.id, catalogItem)}>
+                                      <ThemedText style={styles.ghostButtonText}>Adicionar ao orcamento</ThemedText>
+                                    </Pressable>
+                                  </View>
+                                ))}
+                                {visibleCatalogItems.length === 0 ? (
+                                  <ThemedText style={styles.helperText}>
+                                    Nenhum item encontrado no catalogo.
+                                  </ThemedText>
+                                ) : null}
+                              </View>
+                            </ScrollView>
+                          </View>
+                        ) : null}
+                        {budgetItems.length > 0 ? (
+                          <View style={styles.budgetItemsWrap}>
+                            {budgetItems.map((item, index) => (
+                              <View key={item.id} style={styles.budgetItemCard}>
+                                <ThemedText style={styles.helperText}>Item {index + 1}</ThemedText>
+                                <TextInput
+                                  value={item.description}
+                                  onChangeText={(value) =>
+                                    updateBudgetItem(appointment.id, item.id, { description: value })
+                                  }
+                                  placeholder="Descricao do servico/item"
+                                  placeholderTextColor={AppPalette.inkMuted}
+                                  style={styles.input}
+                                />
+                                <View style={styles.inlineFields}>
+                                  <TextInput
+                                    value={item.amount}
+                                    onChangeText={(value) =>
+                                      updateBudgetItem(appointment.id, item.id, {
+                                        amount: formatCurrencyInput(value),
+                                      })
+                                    }
+                                    placeholder="Valor"
+                                    placeholderTextColor={AppPalette.inkMuted}
+                                    keyboardType="decimal-pad"
+                                    style={[styles.input, styles.inputHalf]}
+                                  />
+                                  <Pressable
+                                    style={[styles.ghostButton, styles.budgetRemoveButton]}
+                                    onPress={() => removeBudgetItem(appointment.id, item.id)}>
+                                    <ThemedText style={styles.ghostButtonText}>Remover</ThemedText>
+                                  </Pressable>
+                                  <Pressable
+                                    style={[styles.ghostButton, styles.budgetRemoveButton]}
+                                    onPress={() => saveBudgetItemToCatalog(appointment.id, item.id)}>
+                                    <ThemedText style={styles.ghostButtonText}>Salvar no catalogo</ThemedText>
+                                  </Pressable>
+                                </View>
+                              </View>
+                            ))}
+                          </View>
+                        ) : null}
+                        <View style={styles.budgetSummaryCard}>
+                          <ThemedText style={styles.helperText}>
+                            Valor base: {formatCurrencyFromCents(commercialSummary.subtotalCents)}
+                          </ThemedText>
+                          <ThemedText style={styles.helperText}>
+                            Desconto: {formatCurrencyFromCents(commercialSummary.discountCents)}
+                          </ThemedText>
+                          <ThemedText style={styles.helperText}>
+                            Total final: {formatCurrencyFromCents(commercialSummary.finalAmountCents)}
+                          </ThemedText>
+                          <ThemedText style={styles.helperText}>
+                            Sinal: {formatCurrencyFromCents(commercialSummary.depositCents)}
+                          </ThemedText>
+                          <ThemedText style={styles.helperText}>
+                            Parcelamento:{' '}
+                            {commercialSummary.installmentCount > 1
+                              ? `${commercialSummary.installmentCount}x de ${formatCurrencyFromCents(
+                                  commercialSummary.installmentValueCents
+                                )}`
+                              : 'Pagamento unico'}
+                          </ThemedText>
+                        </View>
+                      </View>
 
                       <View style={styles.actionsRow}>
                         <Pressable
@@ -1006,23 +1737,48 @@ export default function AgendaScreen() {
                           ]}
                           disabled={pdfLoadingAppointmentId === appointment.id}
                           onPress={async () => {
-                            const budgetAmountCents = parseBudgetToCents(
+                            const budgetSubtotalCents = parseBudgetToCents(
                               budgetValuesByAppointment[appointment.id] ?? ''
                             );
-                            if (!budgetAmountCents) {
+                            if (!budgetSubtotalCents) {
                               showError('Informe um valor de orcamento valido antes de gerar.');
+                              return;
+                            }
+                            if (commercialSummary.finalAmountCents <= 0) {
+                              showError('O total final do orcamento precisa ser maior que zero.');
+                              return;
+                            }
+                            if (commercialSummary.depositCents > commercialSummary.finalAmountCents) {
+                              showError('O sinal nao pode ser maior que o total final.');
                               return;
                             }
 
                             createBudgetFromAppointment({
                               appointmentId: appointment.id,
-                              budgetAmountCents,
+                              budgetSubtotalCents,
+                              budgetAmountCents: commercialSummary.finalAmountCents,
+                              budgetItems: mapBudgetItemsForStorage(appointment.id),
+                              budgetDiscountCents: commercialSummary.discountCents,
+                              budgetDepositCents: commercialSummary.depositCents,
+                              budgetInstallmentCount: commercialSummary.installmentCount,
+                              budgetTitle: budgetDraft.title,
+                              budgetValidityDays: parseValidityDays(budgetDraft.validityDays),
+                              budgetPaymentTerms: budgetDraft.paymentTerms,
+                              budgetNotes: budgetDraft.notes,
                             });
                             setBudgetValuesByAppointment((current) => ({
                               ...current,
                               [appointment.id]: '',
                             }));
-                            await generateAndShareBudgetPdf(appointment.id, budgetAmountCents);
+                            setBudgetItemsByAppointment((current) => ({
+                              ...current,
+                              [appointment.id]: [],
+                            }));
+                            await generateAndShareBudgetPdf(
+                              appointment.id,
+                              commercialSummary.finalAmountCents,
+                              budgetDraft
+                            );
                           }}>
                           <ThemedText style={styles.buttonTextDark}>
                             {pdfLoadingAppointmentId === appointment.id ? 'Gerando PDF...' : 'Gerar orcamento'}
@@ -1035,12 +1791,32 @@ export default function AgendaScreen() {
                   )}
                 </View>
               ) : null}
+                  </>
+                );
+              })()}
                 </ThemedView>
               ))}
             </ScrollView>
           </>
         ) : null}
       </ThemedView>
+      {showDatePicker ? (
+        <DateTimePicker
+          value={buildDateFromForm(form.date, form.time)}
+          mode="date"
+          display={Platform.OS === 'android' ? 'calendar' : 'default'}
+          minimumDate={new Date()}
+          onChange={handleDateChange}
+        />
+      ) : null}
+      {showTimePicker ? (
+        <DateTimePicker
+          value={buildDateFromForm(form.date, form.time)}
+          mode="time"
+          display={Platform.OS === 'android' ? 'clock' : 'spinner'}
+          onChange={handleTimeChange}
+        />
+      ) : null}
       </SafeAreaView>
     </KeyboardAvoidingView>
   );
@@ -1163,6 +1939,10 @@ const styles = StyleSheet.create({
     flex: 1,
     justifyContent: 'center',
   },
+  createModeWrapperKeyboard: {
+    justifyContent: 'flex-start',
+    paddingTop: 8,
+  },
   formCardEditing: {
     borderColor: AppPalette.info,
     borderWidth: 1.5,
@@ -1218,6 +1998,21 @@ const styles = StyleSheet.create({
     fontSize: 14,
     backgroundColor: '#FFFFFF',
     color: AppPalette.ink,
+  },
+  inputSelector: {
+    justifyContent: 'center',
+  },
+  inputSelectorText: {
+    color: AppPalette.ink,
+    fontSize: 14,
+  },
+  inputPlaceholder: {
+    color: AppPalette.inkMuted,
+    fontSize: 14,
+  },
+  multilineInput: {
+    minHeight: 84,
+    textAlignVertical: 'top',
   },
   inlineFields: {
     flexDirection: 'row',
@@ -1330,6 +2125,89 @@ const styles = StyleSheet.create({
     color: AppPalette.ink,
     fontWeight: '600',
   },
+  infoBanner: {
+    borderWidth: 1,
+    borderColor: AppPalette.border,
+    borderRadius: AppMetrics.radiusSm,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    backgroundColor: AppPalette.surfaceMuted,
+    gap: 6,
+  },
+  infoBannerText: {
+    color: AppPalette.ink,
+    fontWeight: '700',
+  },
+  inlineLinkButton: {
+    alignSelf: 'flex-start',
+    borderWidth: 1,
+    borderColor: AppPalette.border,
+    borderRadius: AppMetrics.radiusSm,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    backgroundColor: AppPalette.surface,
+  },
+  inlineLinkButtonText: {
+    color: AppPalette.ink,
+    fontWeight: '700',
+  },
+  projectConfirmCard: {
+    borderWidth: 1,
+    borderColor: AppPalette.border,
+    borderRadius: AppMetrics.radiusMd,
+    padding: AppMetrics.spaceSm,
+    backgroundColor: AppPalette.surface,
+    gap: 8,
+    ...Shadows.card,
+  },
+  budgetItemsWrap: {
+    gap: 8,
+  },
+  catalogWrap: {
+    gap: 8,
+  },
+  catalogScroll: {
+    maxHeight: 220,
+  },
+  catalogList: {
+    gap: 8,
+    paddingBottom: 4,
+  },
+  catalogItemCard: {
+    borderWidth: 1,
+    borderColor: AppPalette.border,
+    borderRadius: AppMetrics.radiusSm,
+    padding: AppMetrics.spaceSm,
+    backgroundColor: AppPalette.surfaceMuted,
+    gap: 6,
+  },
+  catalogItemHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 8,
+    alignItems: 'center',
+  },
+  budgetItemCard: {
+    borderWidth: 1,
+    borderColor: AppPalette.border,
+    borderRadius: AppMetrics.radiusSm,
+    padding: AppMetrics.spaceSm,
+    backgroundColor: AppPalette.surfaceMuted,
+    gap: 8,
+  },
+  budgetSummaryCard: {
+    borderWidth: 1,
+    borderColor: AppPalette.border,
+    borderRadius: AppMetrics.radiusSm,
+    padding: AppMetrics.spaceSm,
+    backgroundColor: AppPalette.surface,
+    gap: 4,
+  },
+  budgetRemoveButton: {
+    alignSelf: 'stretch',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
   badgeText: {
     fontSize: 12,
     fontWeight: '700',
@@ -1354,6 +2232,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: 8,
     marginTop: 6,
+    flexWrap: 'wrap',
+  },
+  inlineActionRow: {
+    flexDirection: 'row',
+    gap: 8,
     flexWrap: 'wrap',
   },
   actionButton: {

@@ -1,10 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
   Alert,
   Image,
   Linking,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -14,19 +12,13 @@ import {
 import { useRouter } from 'expo-router';
 import { FontAwesome } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import * as ImagePicker from 'expo-image-picker';
 
 import { IconSymbol } from '@/components/ui/icon-symbol';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { AppMetrics, AppPalette, Shadows } from '@/constants/theme';
 import { useAppStore } from '@/store/app-store';
-import type { Client, LeadSource, LeadStage } from '@/types/business';
-import {
-  extractTextFromDocumentImageAsync,
-  parseClientDocumentText,
-  type ClientDocumentSuggestions,
-} from '@/services/client-document-ocr';
+import type { BudgetStatus, Client, LeadSource, LeadStage, ProjectStatus } from '@/types/business';
 
 type ClientForm = {
   fullName: string;
@@ -262,59 +254,6 @@ function getFollowUpStatus(nextActionAt?: string) {
   return { label: 'Follow-up futuro', tone: 'ok' as const };
 }
 
-type OcrTargetKey =
-  | 'fullName'
-  | 'documentType'
-  | 'documentNumber'
-  | 'cpf'
-  | 'birthDate'
-  | 'issuer'
-  | 'documentUf'
-  | 'documentValidity'
-  | 'ocrNotes';
-
-type OcrReviewField = {
-  key: OcrTargetKey;
-  label: string;
-  suggestion: string;
-  confidence?: number;
-  current: string;
-  value: string;
-};
-
-const OCR_REVIEW_KEYS: Array<{ key: OcrTargetKey; label: string }> = [
-  { key: 'fullName', label: 'Nome completo' },
-  { key: 'documentType', label: 'Tipo de documento' },
-  { key: 'documentNumber', label: 'Numero do documento' },
-  { key: 'cpf', label: 'CPF' },
-  { key: 'birthDate', label: 'Data de nascimento' },
-  { key: 'issuer', label: 'Orgao emissor / instituicao' },
-  { key: 'documentUf', label: 'UF do documento' },
-  { key: 'documentValidity', label: 'Validade' },
-  { key: 'ocrNotes', label: 'Observacoes OCR' },
-];
-
-function buildReviewFields(
-  suggestions: ClientDocumentSuggestions,
-  currentForm: ClientForm
-): OcrReviewField[] {
-  return OCR_REVIEW_KEYS.reduce<OcrReviewField[]>((acc, entry) => {
-    const suggestedField = suggestions[entry.key];
-    if (!suggestedField?.value?.trim()) return acc;
-
-    const current = (currentForm[entry.key] ?? '').trim();
-    acc.push({
-      key: entry.key,
-      label: entry.label,
-      suggestion: suggestedField.value.trim(),
-      confidence: suggestedField.confidence,
-      current,
-      value: current || suggestedField.value.trim(),
-    });
-    return acc;
-  }, []);
-}
-
 function getCitySuggestions(query: string, cities: string[]) {
   const normalizedQuery = normalizeText(query);
   if (!normalizedQuery) return cities.slice(0, 3);
@@ -322,6 +261,33 @@ function getCitySuggestions(query: string, cities: string[]) {
   return cities
     .filter((city) => normalizeText(city).includes(normalizedQuery))
     .slice(0, 3);
+}
+
+function getProjectStatusLabel(status: ProjectStatus) {
+  const labels: Record<ProjectStatus, string> = {
+    agendado: 'Agendado',
+    visitado: 'Visitado',
+    orcamento_enviado: 'Orcamento enviado',
+    aguardando_aprovacao: 'Aguardando aprovacao',
+    aprovado: 'Aprovado',
+    em_producao: 'Em producao',
+    entregue: 'Entregue',
+    cancelado: 'Cancelado',
+  };
+  return labels[status];
+}
+
+function getBudgetStatusLabel(status: BudgetStatus) {
+  const labels: Record<BudgetStatus, string> = {
+    rascunho: 'Rascunho',
+    enviado: 'Enviado',
+    visualizado: 'Visualizado',
+    negociacao: 'Em negociacao',
+    aprovado: 'Aprovado',
+    reprovado: 'Reprovado',
+    expirado: 'Expirado',
+  };
+  return labels[status];
 }
 
 async function fetchCitiesByStateFromIbge(state: string): Promise<string[]> {
@@ -348,7 +314,7 @@ function phoneToWhatsapp(phone: string) {
 
 export default function ClientesScreen() {
   const router = useRouter();
-  const { clients, upsertClient, deleteClient } = useAppStore();
+  const { clients, appointments, projects, upsertClient, deleteClient } = useAppStore();
   const [editingClientId, setEditingClientId] = useState<string | null>(null);
   const [expandedClientId, setExpandedClientId] = useState<string | null>(null);
   const [actionMenuClientId, setActionMenuClientId] = useState<string | null>(null);
@@ -358,13 +324,6 @@ export default function ClientesScreen() {
   const [error, setError] = useState('');
   const [citiesByState, setCitiesByState] = useState<Record<string, string[]>>({});
   const [isLoadingCities, setIsLoadingCities] = useState(false);
-  const [isOcrModalVisible, setIsOcrModalVisible] = useState(false);
-  const [isOcrProcessing, setIsOcrProcessing] = useState(false);
-  const [ocrError, setOcrError] = useState('');
-  const [ocrRawText, setOcrRawText] = useState('');
-  const [ocrManualText, setOcrManualText] = useState('');
-  const [ocrImageUri, setOcrImageUri] = useState<string | null>(null);
-  const [ocrReviewFields, setOcrReviewFields] = useState<OcrReviewField[]>([]);
 
   const title = editingClientId ? 'Editar cliente' : 'Novo cliente';
 
@@ -400,6 +359,84 @@ export default function ClientesScreen() {
     () => getCitySuggestions(form.city, availableCities),
     [availableCities, form.city]
   );
+
+  const clientHistoryById = useMemo(() => {
+    return clients.reduce<
+      Record<
+        string,
+        {
+          appointmentsCount: number;
+          projectsCount: number;
+          budgetsCount: number;
+          approvedBudgetsCount: number;
+          afterSalesCount: number;
+          lastVisitAt?: string;
+          lastProjectAt?: string;
+          timeline: { id: string; at: string; label: string; detail: string }[];
+        }
+      >
+    >((acc, client) => {
+      const clientAppointments = appointments
+        .filter((item) => item.clientId === client.id)
+        .sort((a, b) => new Date(b.scheduledAt).getTime() - new Date(a.scheduledAt).getTime());
+      const clientProjects = projects
+        .filter((item) => item.clientId === client.id)
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      const timeline = [
+        ...clientAppointments.map((item) => ({
+          id: `appointment-${item.id}`,
+          at: item.updatedAt || item.scheduledAt,
+          label: 'Visita',
+          detail: `${formatIsoDateTimeToPtBr(item.scheduledAt)} • ${item.status}`,
+        })),
+        ...clientProjects.map((item) => ({
+          id: `project-${item.id}`,
+          at: item.updatedAt || item.createdAt,
+          label: 'Projeto',
+          detail: `${item.title} • ${getProjectStatusLabel(item.status)}`,
+        })),
+        ...clientProjects
+          .filter((item) => item.budgetSentAt)
+          .map((item) => ({
+            id: `budget-${item.id}`,
+            at: item.budgetSentAt as string,
+            label: 'Orcamento',
+            detail: `${item.budgetTitle ?? item.title} • ${getBudgetStatusLabel(item.budgetStatus)}`,
+          })),
+        ...clientProjects
+          .filter((item) => item.budgetApprovedAt)
+          .map((item) => ({
+            id: `approval-${item.id}`,
+            at: item.budgetApprovedAt as string,
+            label: 'Aceite',
+            detail: `${item.budgetApprovedByName?.trim() || client.fullName} • ${item.budgetApprovedChannel || 'comercial'}`,
+          })),
+        ...clientProjects.flatMap((item) =>
+          (item.afterSalesCases ?? []).map((caseItem) => ({
+            id: `after-sales-${caseItem.id}`,
+            at: caseItem.openedAt,
+            label: 'Pos-venda',
+            detail: `${caseItem.description} • ${caseItem.status}`,
+          }))
+        ),
+      ]
+        .filter((item) => item.at)
+        .sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime())
+        .slice(0, 8);
+
+      acc[client.id] = {
+        appointmentsCount: clientAppointments.length,
+        projectsCount: clientProjects.length,
+        budgetsCount: clientProjects.filter((item) => item.budgetSentAt).length,
+        approvedBudgetsCount: clientProjects.filter((item) => item.budgetStatus === 'aprovado').length,
+        afterSalesCount: clientProjects.reduce((total, item) => total + (item.afterSalesCases?.length ?? 0), 0),
+        lastVisitAt: clientAppointments[0]?.scheduledAt,
+        lastProjectAt: clientProjects[0]?.createdAt,
+        timeline,
+      };
+      return acc;
+    }, {});
+  }, [appointments, clients, projects]);
 
   useEffect(() => {
     const state = form.state;
@@ -568,6 +605,9 @@ export default function ClientesScreen() {
         lastContactAt,
         nextAction: nextAction || undefined,
         nextActionAt,
+        nextActionAuto: false,
+        nextActionAutoStep: undefined,
+        nextActionAutoAnchorAt: undefined,
         documentType: form.documentType.trim() || undefined,
         documentNumber: form.documentNumber.trim() || undefined,
         cpf: form.cpf.trim() || undefined,
@@ -589,6 +629,9 @@ export default function ClientesScreen() {
         lastContactAt,
         nextAction: nextAction || undefined,
         nextActionAt,
+        nextActionAuto: false,
+        nextActionAutoStep: undefined,
+        nextActionAutoAnchorAt: undefined,
         documentType: form.documentType.trim() || undefined,
         documentNumber: form.documentNumber.trim() || undefined,
         cpf: form.cpf.trim() || undefined,
@@ -677,92 +720,6 @@ export default function ClientesScreen() {
     });
   };
 
-  const closeOcrFlow = () => {
-    setIsOcrModalVisible(false);
-    setIsOcrProcessing(false);
-    setOcrError('');
-    setOcrRawText('');
-    setOcrManualText('');
-    setOcrImageUri(null);
-    setOcrReviewFields([]);
-  };
-
-  const processOcrText = (rawText: string) => {
-    const suggestions = parseClientDocumentText(rawText);
-    const reviewFields = buildReviewFields(suggestions, form);
-    setOcrRawText(rawText);
-    setOcrReviewFields(reviewFields);
-    if (reviewFields.length === 0) {
-      setOcrError('Nao foi possivel identificar campos com confianca suficiente. Revise manualmente.');
-    } else {
-      setOcrError('');
-    }
-  };
-
-  const handleOpenDocumentCamera = async () => {
-    try {
-      const permission = await ImagePicker.requestCameraPermissionsAsync();
-      if (!permission.granted) {
-        setOcrError('Permissao de camera negada. Libere nas configuracoes para usar leitura assistida.');
-        setIsOcrModalVisible(true);
-        return;
-      }
-
-      const result = await ImagePicker.launchCameraAsync({
-        mediaTypes: ['images'],
-        quality: 0.8,
-        allowsEditing: false,
-      });
-      if (result.canceled || !result.assets?.[0]?.uri) return;
-
-      const imageUri = result.assets[0].uri;
-      setIsOcrModalVisible(true);
-      setIsOcrProcessing(true);
-      setOcrError('');
-      setOcrImageUri(imageUri);
-      setOcrReviewFields([]);
-
-      const ocrResult = await extractTextFromDocumentImageAsync(imageUri);
-      if (!ocrResult.ok || !ocrResult.rawText.trim()) {
-        setOcrError(ocrResult.error || 'Falha na leitura OCR do documento.');
-        setOcrRawText(ocrResult.rawText || '');
-        return;
-      }
-
-      processOcrText(ocrResult.rawText);
-    } catch {
-      setIsOcrModalVisible(true);
-      setOcrError('Nao foi possivel abrir a camera agora. Tente novamente.');
-    } finally {
-      setIsOcrProcessing(false);
-    }
-  };
-
-  const handleProcessManualOcrText = () => {
-    if (!ocrManualText.trim()) {
-      setOcrError('Cole o texto OCR para gerar sugestoes.');
-      return;
-    }
-    processOcrText(ocrManualText.trim());
-  };
-
-  const handleApplyOcrReview = () => {
-    if (ocrReviewFields.length === 0) {
-      setOcrError('Nenhum campo revisado para aplicar.');
-      return;
-    }
-
-    setForm((current) => {
-      const next = { ...current };
-      ocrReviewFields.forEach((field) => {
-        next[field.key] = field.value;
-      });
-      return next;
-    });
-    setError('');
-    closeOcrFlow();
-  };
-
   return (
     <SafeAreaView style={styles.safeArea} edges={['top']}>
     <ThemedView style={styles.container}>
@@ -833,12 +790,6 @@ export default function ClientesScreen() {
               keyboardType="phone-pad"
               style={styles.input}
             />
-            <Pressable style={styles.ghostButton} onPress={handleOpenDocumentCamera}>
-              <ThemedText style={styles.ghostButtonText}>Ler documento com camera</ThemedText>
-            </Pressable>
-            <ThemedText style={styles.helperText}>
-              Leitura assistida: revise os dados antes de preencher.
-            </ThemedText>
             <ThemedText style={styles.fieldLabel}>Origem do lead</ThemedText>
             <View style={styles.chipRow}>
               {LEAD_SOURCE_OPTIONS.map((option) => (
@@ -1096,6 +1047,39 @@ export default function ClientesScreen() {
                         Data do follow-up:{' '}
                         {client.nextActionAt ? formatIsoDateTimeToPtBr(client.nextActionAt) : 'Nao definida'}
                       </ThemedText>
+                      <View style={styles.historyCard}>
+                        <ThemedText style={styles.detailText}>Historico unificado</ThemedText>
+                        <ThemedText style={styles.helperText}>
+                          Visitas: {clientHistoryById[client.id]?.appointmentsCount ?? 0} • Projetos:{' '}
+                          {clientHistoryById[client.id]?.projectsCount ?? 0}
+                        </ThemedText>
+                        <ThemedText style={styles.helperText}>
+                          Orcamentos: {clientHistoryById[client.id]?.budgetsCount ?? 0} • Aprovados:{' '}
+                          {clientHistoryById[client.id]?.approvedBudgetsCount ?? 0} • Pos-venda:{' '}
+                          {clientHistoryById[client.id]?.afterSalesCount ?? 0}
+                        </ThemedText>
+                        <ThemedText style={styles.helperText}>
+                          Ultima visita:{' '}
+                          {clientHistoryById[client.id]?.lastVisitAt
+                            ? formatIsoDateTimeToPtBr(clientHistoryById[client.id]?.lastVisitAt)
+                            : 'Nao registrada'}
+                        </ThemedText>
+                        <ThemedText style={styles.helperText}>
+                          Ultimo projeto:{' '}
+                          {clientHistoryById[client.id]?.lastProjectAt
+                            ? formatIsoDateToPtBr(clientHistoryById[client.id]?.lastProjectAt)
+                            : 'Nao registrado'}
+                        </ThemedText>
+                        {(clientHistoryById[client.id]?.timeline ?? []).map((entry) => (
+                          <View key={`${client.id}-${entry.id}`} style={styles.timelineEventRow}>
+                            <ThemedText style={styles.timelineEventLabel}>{entry.label}</ThemedText>
+                            <ThemedText style={styles.timelineEventDate}>
+                              {formatIsoDateTimeToPtBr(entry.at)}
+                            </ThemedText>
+                            <ThemedText style={styles.helperText}>{entry.detail}</ThemedText>
+                          </View>
+                        ))}
+                      </View>
                       <ThemedText style={styles.detailText}>
                         Documento: {client.documentType || 'Nao informado'} {client.documentNumber ? `- ${client.documentNumber}` : ''}
                       </ThemedText>
@@ -1137,114 +1121,6 @@ export default function ClientesScreen() {
         </View>
       </ScrollView>
 
-      <Modal visible={isOcrModalVisible} transparent animationType="fade" onRequestClose={closeOcrFlow}>
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <ThemedText style={styles.formTitle}>Leitura assistida de documento</ThemedText>
-            {ocrImageUri ? (
-              <Image source={{ uri: ocrImageUri }} style={styles.previewImage} resizeMode="cover" />
-            ) : null}
-
-            {isOcrProcessing ? (
-              <View style={styles.processingWrap}>
-                <ActivityIndicator color={AppPalette.ink} />
-                <ThemedText style={styles.helperText}>Processando OCR...</ThemedText>
-              </View>
-            ) : null}
-
-            {!isOcrProcessing && ocrReviewFields.length > 0 ? (
-              <ScrollView style={styles.reviewList} contentContainerStyle={styles.reviewListContent}>
-                {ocrReviewFields.map((field) => (
-                  <View key={`${field.key}`} style={styles.reviewFieldCard}>
-                    <ThemedText style={styles.fieldLabel}>
-                      {field.label}
-                      {field.confidence != null ? ` (${Math.round(field.confidence * 100)}%)` : ''}
-                    </ThemedText>
-                    {field.current ? (
-                      <ThemedText style={styles.reviewCurrentText}>Atual: {field.current}</ThemedText>
-                    ) : (
-                      <ThemedText style={styles.reviewCurrentText}>Atual: vazio</ThemedText>
-                    )}
-                    <ThemedText style={styles.reviewSuggestedText}>Sugerido: {field.suggestion}</ThemedText>
-                    <TextInput
-                      value={field.value}
-                      onChangeText={(value) =>
-                        setOcrReviewFields((current) =>
-                          current.map((item) => (item.key === field.key ? { ...item, value } : item))
-                        )
-                      }
-                      placeholder="Valor final para preencher"
-                      placeholderTextColor={AppPalette.inkMuted}
-                      style={styles.input}
-                    />
-                    <View style={styles.inlineActionRow}>
-                      <Pressable
-                        style={styles.ghostButton}
-                        onPress={() =>
-                          setOcrReviewFields((current) =>
-                            current.map((item) =>
-                              item.key === field.key ? { ...item, value: item.current || item.value } : item
-                            )
-                          )
-                        }>
-                        <ThemedText style={styles.ghostButtonText}>Manter atual</ThemedText>
-                      </Pressable>
-                      <Pressable
-                        style={styles.ghostButton}
-                        onPress={() =>
-                          setOcrReviewFields((current) =>
-                            current.map((item) =>
-                              item.key === field.key ? { ...item, value: item.suggestion } : item
-                            )
-                          )
-                        }>
-                        <ThemedText style={styles.ghostButtonText}>Usar sugerido</ThemedText>
-                      </Pressable>
-                    </View>
-                  </View>
-                ))}
-              </ScrollView>
-            ) : null}
-
-            {!isOcrProcessing && ocrReviewFields.length === 0 ? (
-              <>
-                <TextInput
-                  value={ocrManualText}
-                  onChangeText={setOcrManualText}
-                  placeholder="Se necessario, cole aqui o texto OCR bruto"
-                  placeholderTextColor={AppPalette.inkMuted}
-                  multiline
-                  style={[styles.input, styles.notesInput]}
-                />
-                <Pressable style={styles.ghostButton} onPress={handleProcessManualOcrText}>
-                  <ThemedText style={styles.ghostButtonText}>Gerar sugestoes pelo texto</ThemedText>
-                </Pressable>
-              </>
-            ) : null}
-
-            {ocrError ? <ThemedText style={styles.errorText}>{ocrError}</ThemedText> : null}
-            {ocrRawText ? (
-              <ThemedText style={styles.helperText}>Texto OCR bruto disponivel para revisao manual.</ThemedText>
-            ) : null}
-
-            <View style={styles.formActions}>
-              {!isOcrProcessing && ocrReviewFields.length > 0 ? (
-                <Pressable style={styles.actionButton} onPress={handleApplyOcrReview}>
-                  <ThemedText style={styles.actionButtonText}>Confirmar e preencher</ThemedText>
-                </Pressable>
-              ) : null}
-              {!isOcrProcessing ? (
-                <Pressable style={styles.ghostButton} onPress={handleOpenDocumentCamera}>
-                  <ThemedText style={styles.ghostButtonText}>Tentar novamente</ThemedText>
-                </Pressable>
-              ) : null}
-              <Pressable style={styles.ghostButton} onPress={closeOcrFlow}>
-                <ThemedText style={styles.ghostButtonText}>Cancelar</ThemedText>
-              </Pressable>
-            </View>
-          </View>
-        </View>
-      </Modal>
     </ThemedView>
     </SafeAreaView>
   );
@@ -1541,6 +1417,31 @@ const styles = StyleSheet.create({
     paddingTop: 8,
     gap: 8,
   },
+  historyCard: {
+    borderWidth: 1,
+    borderColor: AppPalette.border,
+    borderRadius: AppMetrics.radiusSm,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    backgroundColor: AppPalette.surfaceMuted,
+    gap: 4,
+  },
+  timelineEventRow: {
+    borderTopWidth: 1,
+    borderTopColor: AppPalette.border,
+    paddingTop: 6,
+    gap: 2,
+  },
+  timelineEventLabel: {
+    color: AppPalette.ink,
+    fontWeight: '800',
+    fontSize: 12,
+  },
+  timelineEventDate: {
+    color: AppPalette.inkMuted,
+    fontSize: 11,
+    fontWeight: '700',
+  },
   detailText: {
     color: AppPalette.ink,
     fontWeight: '600',
@@ -1548,59 +1449,6 @@ const styles = StyleSheet.create({
   detailActions: {
     flexDirection: 'row',
     gap: 8,
-  },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(25, 31, 38, 0.55)',
-    justifyContent: 'center',
-    padding: 18,
-  },
-  modalCard: {
-    borderRadius: AppMetrics.radiusMd,
-    padding: AppMetrics.spaceSm,
-    backgroundColor: AppPalette.surface,
-    borderWidth: 1,
-    borderColor: AppPalette.border,
-    gap: 8,
-    maxHeight: '88%',
-    ...Shadows.card,
-  },
-  previewImage: {
-    width: '100%',
-    height: 120,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: AppPalette.border,
-  },
-  processingWrap: {
-    flexDirection: 'row',
-    gap: 8,
-    alignItems: 'center',
-  },
-  reviewList: {
-    maxHeight: 300,
-  },
-  reviewListContent: {
-    gap: 8,
-    paddingBottom: 2,
-  },
-  reviewFieldCard: {
-    borderRadius: AppMetrics.radiusSm,
-    padding: 8,
-    borderWidth: 1,
-    borderColor: AppPalette.border,
-    backgroundColor: AppPalette.surfaceMuted,
-    gap: 6,
-  },
-  reviewCurrentText: {
-    color: '#334155',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  reviewSuggestedText: {
-    color: '#1F2937',
-    fontSize: 12,
-    fontWeight: '700',
   },
 });
 

@@ -1,14 +1,30 @@
-import { useMemo, useState } from 'react';
-import { Image, Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useEffect, useMemo, useState } from 'react';
+import { Alert, Image, Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { useAppStore } from '@/store/app-store';
-import type { AfterSalesStatus, BudgetStatus, Project, ProjectStatus } from '@/types/business';
+import type {
+  AfterSalesPriority,
+  AfterSalesStatus,
+  BudgetApprovalChannel,
+  BudgetStatus,
+  Project,
+  ProjectStageEntry,
+  ProjectStageId,
+  ProjectStatus,
+} from '@/types/business';
 import { IconSymbol } from '@/components/ui/icon-symbol';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
-import { isProjectNearDue, isProjectOverdue, NEAR_DUE_DAYS } from '@/constants/project-rules';
+import {
+  buildProjectTimeline,
+  getDefaultProjectStageEntries,
+  isProjectNearDue,
+  isProjectOverdue,
+  NEAR_DUE_DAYS,
+  PROJECT_STAGE_PLAN,
+} from '@/constants/project-rules';
 
 const projectStatusLabel: Record<ProjectStatus, string> = {
   agendado: 'Agendado',
@@ -24,9 +40,18 @@ const projectStatusLabel: Record<ProjectStatus, string> = {
 const budgetStatusLabel: Record<BudgetStatus, string> = {
   rascunho: 'Rascunho',
   enviado: 'Enviado',
+  visualizado: 'Visualizado',
+  negociacao: 'Em negociacao',
   aprovado: 'Aprovado',
   reprovado: 'Reprovado',
   expirado: 'Expirado',
+};
+
+const budgetApprovalChannelLabel: Record<BudgetApprovalChannel, string> = {
+  whatsapp: 'WhatsApp',
+  telefone: 'Telefone',
+  presencial: 'Presencial',
+  email: 'E-mail',
 };
 
 const BG = '#E7EAEE';
@@ -53,6 +78,17 @@ function formatDate(value?: string) {
     month: '2-digit',
     year: 'numeric',
   });
+}
+
+function getBudgetStatusTone(status: BudgetStatus) {
+  if (status === 'aprovado') return 'ok' as const;
+  if (status === 'reprovado' || status === 'expirado') return 'danger' as const;
+  if (status === 'visualizado' || status === 'negociacao') return 'warning' as const;
+  return 'neutral' as const;
+}
+
+function clientNameById(clientId: string, clients: { id: string; fullName: string }[]) {
+  return clients.find((item) => item.id === clientId)?.fullName ?? '';
 }
 
 function getDaysUntil(dateIso?: string) {
@@ -112,6 +148,67 @@ const afterSalesStatusLabel: Record<AfterSalesStatus, string> = {
   resolvido: 'Resolvido',
 };
 
+const afterSalesPriorityLabel: Record<AfterSalesPriority, string> = {
+  baixa: 'Baixa',
+  media: 'Media',
+  alta: 'Alta',
+};
+
+const PRODUCTIVITY_TEMPLATE: Record<NonNullable<Project['projectType']>, string[]> = {
+  cozinha: ['Medicao de parede e ponto hidraulico', 'Definir ferragens e cor', 'Checklist de instalacao'],
+  quarto: ['Levantamento de medidas internas', 'Definir portas/gavetas', 'Planejar montagem no local'],
+  banheiro: ['Conferir areas umidas', 'Escolher materiais resistentes', 'Validar acabamento e vedacao'],
+  home_office: ['Mapear tomadas e cabos', 'Ergonomia da bancada', 'Planejar passagens tecnicas'],
+  outro: ['Levantamento tecnico', 'Definir materiais', 'Validar instalacao final'],
+};
+
+const stageStatusById: Record<ProjectStageId, ProjectStatus> = {
+  levantamento: 'agendado',
+  orcamento: 'visitado',
+  aprovacao: 'aguardando_aprovacao',
+  producao: 'em_producao',
+  instalacao: 'em_producao',
+  entrega: 'entregue',
+};
+
+function formatDateInput(value: string) {
+  const digits = value.replace(/\D/g, '').slice(0, 8);
+  if (digits.length <= 2) return digits;
+  if (digits.length <= 4) return `${digits.slice(0, 2)}/${digits.slice(2)}`;
+  return `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
+}
+
+function parsePtBrDateToIso(value: string) {
+  const [day, month, year] = value.split('/').map(Number);
+  if (!day || !month || !year) return undefined;
+  const date = new Date(year, month - 1, day, 12, 0, 0, 0);
+  if (Number.isNaN(date.getTime())) return undefined;
+  if (date.getDate() !== day || date.getMonth() !== month - 1 || date.getFullYear() !== year) return undefined;
+  return date.toISOString();
+}
+
+function inferProjectType(project: Project): NonNullable<Project['projectType']> {
+  if (project.projectType) return project.projectType;
+  const env = (project.environment ?? '').toLowerCase();
+  if (env.includes('cozinha')) return 'cozinha';
+  if (env.includes('quarto')) return 'quarto';
+  if (env.includes('banheiro')) return 'banheiro';
+  if (env.includes('office') || env.includes('escritorio')) return 'home_office';
+  return 'outro';
+}
+
+function getAfterSalesSlaTone(caseItem: NonNullable<Project['afterSalesCases']>[number]) {
+  if (!caseItem.dueAt || caseItem.status === 'resolvido') return 'ok' as const;
+  const due = new Date(caseItem.dueAt).getTime();
+  if (Number.isNaN(due)) return 'ok' as const;
+  const now = Date.now();
+  if (due < now) return 'danger' as const;
+  const todayLimit = new Date();
+  todayLimit.setHours(23, 59, 59, 999);
+  if (due <= todayLimit.getTime()) return 'warning' as const;
+  return 'ok' as const;
+}
+
 function getCurrentStage(status: ProjectStatus) {
   const stageMap: Record<ProjectStatus, string> = {
     agendado: 'Levantamento',
@@ -124,6 +221,10 @@ function getCurrentStage(status: ProjectStatus) {
     cancelado: 'Projeto cancelado',
   };
   return stageMap[status];
+}
+
+function getProjectCurrentStage(project: Project) {
+  return project.currentStage?.trim() || getCurrentStage(project.status);
 }
 
 function getProgressPercent(status: ProjectStatus) {
@@ -160,9 +261,36 @@ function getInstallationChecklist(project: Project) {
   );
 }
 
+function getProjectStageEntries(project: Project) {
+  return getDefaultProjectStageEntries({
+    status: project.status,
+    currentStage: project.currentStage,
+    currentStageId: project.currentStageId,
+    existingStages: project.stageEntries,
+    referenceDate: project.referenceDate ?? project.createdAt,
+  });
+}
+
+function getProjectStageIndex(project: Project) {
+  const stages = getProjectStageEntries(project);
+  if (project.currentStageId) {
+    const byId = stages.findIndex((item) => item.id === project.currentStageId);
+    if (byId >= 0) return byId;
+  }
+  const currentStageText = project.currentStage?.trim().toLowerCase();
+  if (currentStageText) {
+    const byLabel = stages.findIndex((item) => item.label.toLowerCase() === currentStageText);
+    if (byLabel >= 0) return byLabel;
+  }
+  if (project.status === 'entregue') return stages.length - 1;
+  return Math.max(0, PROJECT_STAGE_PLAN.findIndex((item) => stageStatusById[item.id] === project.status));
+}
+
 export default function ProjetosScreen() {
   const router = useRouter();
-  const { projects, clients, updateProject, stockMovements, stockItems } = useAppStore();
+  const params = useLocalSearchParams<{ projectId?: string }>();
+  const { projects, clients, updateProject, acceptProjectBudget, stockMovements, stockItems } =
+    useAppStore();
   const [quickFilter, setQuickFilter] = useState<ProjectQuickFilter>('todos');
   const [afterSalesFilter, setAfterSalesFilter] = useState<AfterSalesQuickFilter>('todos');
   const [searchTerm, setSearchTerm] = useState('');
@@ -171,6 +299,31 @@ export default function ProjetosScreen() {
   const [editEnvironment, setEditEnvironment] = useState('');
   const [editNotes, setEditNotes] = useState('');
   const [afterSalesDraftByProject, setAfterSalesDraftByProject] = useState<Record<string, string>>({});
+  const [afterSalesDueDateByProject, setAfterSalesDueDateByProject] = useState<Record<string, string>>(
+    {}
+  );
+  const [afterSalesPriorityByProject, setAfterSalesPriorityByProject] = useState<
+    Record<string, AfterSalesPriority>
+  >({});
+  const [approvalNameByProject, setApprovalNameByProject] = useState<Record<string, string>>({});
+  const [approvalNotesByProject, setApprovalNotesByProject] = useState<Record<string, string>>({});
+  const [approvalChannelByProject, setApprovalChannelByProject] = useState<
+    Record<string, BudgetApprovalChannel>
+  >({});
+  const [stageEditingKey, setStageEditingKey] = useState<string | null>(null);
+  const [stageResponsibleDraft, setStageResponsibleDraft] = useState('');
+  const [stageNotesDraft, setStageNotesDraft] = useState('');
+
+  useEffect(() => {
+    const projectIdParam = Array.isArray(params.projectId) ? params.projectId[0] : params.projectId;
+    if (!projectIdParam) return;
+    const foundProject = projects.find((item) => item.id === projectIdParam);
+    if (!foundProject) return;
+    setExpandedProjectId(projectIdParam);
+    setQuickFilter('todos');
+    setAfterSalesFilter('todos');
+    setSearchTerm('');
+  }, [params.projectId, projects]);
 
   const materialMissingItemsByProject = useMemo(() => {
     const lowStockItemIds = new Set(stockItems.filter((item) => item.currentQuantity <= item.minimumQuantity).map((item) => item.id));
@@ -208,7 +361,24 @@ export default function ProjetosScreen() {
       return days != null ? days <= -3 : false;
     }).length;
 
-    return { comercial, producao, entrega, cancelados, followUpBudget };
+    const delivered = projects.filter((project) => project.status === 'entregue' && project.actualDeliveryDate);
+    const avgDeliveryDays = delivered.length
+      ? Math.round(
+          delivered.reduce((acc, project) => {
+            const start = new Date(project.createdAt).getTime();
+            const end = new Date(project.actualDeliveryDate as string).getTime();
+            if (Number.isNaN(start) || Number.isNaN(end) || end < start) return acc;
+            return acc + Math.ceil((end - start) / (1000 * 60 * 60 * 24));
+          }, 0) / delivered.length
+        )
+      : 0;
+    const delayedDeliveries = delivered.filter((project) => {
+      if (!project.estimatedDeliveryDate || !project.actualDeliveryDate) return false;
+      return new Date(project.actualDeliveryDate).getTime() > new Date(project.estimatedDeliveryDate).getTime();
+    }).length;
+    const delayRate = delivered.length ? Math.round((delayedDeliveries / delivered.length) * 100) : 0;
+
+    return { comercial, producao, entrega, cancelados, followUpBudget, avgDeliveryDays, delayRate };
   }, [projects]);
 
   const visibleProjects = useMemo(() => {
@@ -268,6 +438,13 @@ export default function ProjetosScreen() {
     });
   }, [afterSalesFilter, clients, projects, quickFilter, searchTerm]);
 
+  const orderedProjects = useMemo(() => {
+    if (!expandedProjectId) return visibleProjects;
+    const expandedProject = visibleProjects.find((item) => item.id === expandedProjectId);
+    if (!expandedProject) return visibleProjects;
+    return [expandedProject, ...visibleProjects.filter((item) => item.id !== expandedProjectId)];
+  }, [expandedProjectId, visibleProjects]);
+
   const startEditingLocalData = (project: Project) => {
     setEditingProjectId(project.id);
     setEditEnvironment(project.environment ?? '');
@@ -286,6 +463,79 @@ export default function ProjetosScreen() {
       notes: editNotes.trim() || undefined,
     });
     cancelEditingLocalData();
+  };
+
+  const startEditingStage = (projectId: string, stage: ProjectStageEntry) => {
+    setStageEditingKey(`${projectId}:${stage.id}`);
+    setStageResponsibleDraft(stage.responsible ?? '');
+    setStageNotesDraft(stage.notes ?? '');
+  };
+
+  const cancelEditingStage = () => {
+    setStageEditingKey(null);
+    setStageResponsibleDraft('');
+    setStageNotesDraft('');
+  };
+
+  const saveStageDetails = (project: Project, stageId: ProjectStageId) => {
+    const nextStages = getProjectStageEntries(project).map((stage) =>
+      stage.id === stageId
+        ? {
+            ...stage,
+            responsible: stageResponsibleDraft.trim() || undefined,
+            notes: stageNotesDraft.trim() || undefined,
+          }
+        : stage
+    );
+    updateProject(project.id, { stageEntries: nextStages });
+    cancelEditingStage();
+  };
+
+  const moveProjectToStage = (project: Project, direction: 'back' | 'forward') => {
+    const now = new Date().toISOString();
+    const stages = getProjectStageEntries(project);
+    const currentIndex = getProjectStageIndex(project);
+    const nextIndex =
+      direction === 'forward'
+        ? Math.min(stages.length - 1, currentIndex + 1)
+        : Math.max(0, currentIndex - 1);
+
+    if (nextIndex === currentIndex) return;
+
+    const nextStages = stages.map((stage, index) => {
+      if (index < nextIndex) {
+        return {
+          ...stage,
+          startedAt: stage.startedAt ?? now,
+          completedAt: stage.completedAt ?? now,
+        };
+      }
+
+      if (index === nextIndex) {
+        return {
+          ...stage,
+          startedAt: stage.startedAt ?? now,
+          completedAt: direction === 'back' ? undefined : stage.completedAt,
+        };
+      }
+
+      return direction === 'back'
+        ? {
+            ...stage,
+            startedAt: undefined,
+            completedAt: undefined,
+          }
+        : stage;
+    });
+
+    const nextStage = nextStages[nextIndex];
+    updateProject(project.id, {
+      stageEntries: nextStages,
+      currentStageId: nextStage.id,
+      currentStage: nextStage.label,
+      status: stageStatusById[nextStage.id],
+      actualDeliveryDate: nextStage.id === 'entrega' ? project.actualDeliveryDate ?? now : project.actualDeliveryDate,
+    });
   };
 
   const toggleInstallationItem = (
@@ -320,6 +570,8 @@ export default function ProjetosScreen() {
   const addAfterSalesCase = (project: Project) => {
     const draft = afterSalesDraftByProject[project.id]?.trim();
     if (!draft) return;
+    const dueAt = parsePtBrDateToIso(afterSalesDueDateByProject[project.id] ?? '');
+    const priority = afterSalesPriorityByProject[project.id] ?? 'media';
 
     const currentCases = project.afterSalesCases ?? [];
     updateProject(project.id, {
@@ -328,12 +580,16 @@ export default function ProjetosScreen() {
           id: `afs-${Date.now()}`,
           openedAt: new Date().toISOString(),
           status: 'aberto',
+          priority,
+          dueAt,
           description: draft,
         },
         ...currentCases,
       ],
     });
     setAfterSalesDraftByProject((current) => ({ ...current, [project.id]: '' }));
+    setAfterSalesDueDateByProject((current) => ({ ...current, [project.id]: '' }));
+    setAfterSalesPriorityByProject((current) => ({ ...current, [project.id]: 'media' }));
   };
 
   const updateAfterSalesStatus = (project: Project, caseId: string, status: AfterSalesStatus) => {
@@ -342,6 +598,69 @@ export default function ProjetosScreen() {
         item.id === caseId ? { ...item, status } : item
       ),
     });
+  };
+
+  const startProductionWithStockCheck = (project: Project) => {
+    const now = new Date().toISOString();
+    const stages = getProjectStageEntries(project).map((stage) => {
+      if (stage.id === 'levantamento' || stage.id === 'orcamento' || stage.id === 'aprovacao') {
+        return {
+          ...stage,
+          startedAt: stage.startedAt ?? now,
+          completedAt: stage.completedAt ?? now,
+        };
+      }
+      if (stage.id === 'producao') {
+        return {
+          ...stage,
+          startedAt: stage.startedAt ?? now,
+        };
+      }
+      return stage;
+    });
+
+    const missingItems = materialMissingItemsByProject[project.id] ?? [];
+    if (missingItems.length === 0) {
+      updateProject(project.id, {
+        status: 'em_producao',
+        currentStageId: 'producao',
+        currentStage: 'Producao',
+        stageEntries: stages,
+      });
+      return;
+    }
+
+    Alert.alert(
+      'Alerta de estoque',
+      `Itens com risco de falta: ${missingItems.slice(0, 3).join(', ')}.`,
+      [
+        { text: 'Reservar no estoque', onPress: () => router.push('/(tabs)/estoque') },
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Produzir mesmo assim',
+          onPress: () =>
+            updateProject(project.id, {
+              status: 'em_producao',
+              currentStageId: 'producao',
+              currentStage: 'Producao',
+              stageEntries: stages,
+            }),
+        },
+      ]
+    );
+  };
+
+  const registerBudgetApproval = (project: Project) => {
+    const approvedByName = approvalNameByProject[project.id]?.trim() || clientNameById(project.clientId, clients);
+    acceptProjectBudget({
+      projectId: project.id,
+      approvedByName,
+      approvedChannel: approvalChannelByProject[project.id] ?? 'whatsapp',
+      approvalNotes: approvalNotesByProject[project.id]?.trim(),
+    });
+    setApprovalNameByProject((current) => ({ ...current, [project.id]: '' }));
+    setApprovalNotesByProject((current) => ({ ...current, [project.id]: '' }));
+    setApprovalChannelByProject((current) => ({ ...current, [project.id]: 'whatsapp' }));
   };
 
   return (
@@ -399,6 +718,9 @@ export default function ProjetosScreen() {
               </ThemedText>
             </View>
           ) : null}
+          <ThemedText style={styles.subtitle}>
+            Prazo medio entrega: {pipelineSummary.avgDeliveryDays || 0}d • Taxa de atraso: {pipelineSummary.delayRate}%
+          </ThemedText>
           <TextInput
             value={searchTerm}
             onChangeText={setSearchTerm}
@@ -455,27 +777,36 @@ export default function ProjetosScreen() {
             {visibleProjects.length} projeto(s) listado(s)
           </ThemedText>
 
-          {visibleProjects.map((project) => {
+          {orderedProjects.map((project) => {
             const client = clients.find((item) => item.id === project.clientId);
             const isExpanded = expandedProjectId === project.id;
             const isEditingLocal = editingProjectId === project.id;
             const missingItems = materialMissingItemsByProject[project.id] ?? [];
 
             return (
-              <ThemedView key={project.id} style={styles.card}>
+              <ThemedView key={project.id} style={[styles.card, isExpanded && styles.cardExpanded]}>
+                <View style={styles.cardHeaderStrip}>
+                  <ThemedText style={styles.cardHeaderStripText}>
+                    {client?.fullName ?? 'Cliente nao encontrado'}
+                  </ThemedText>
+                </View>
                 <View style={styles.row}>
-                  <ThemedText style={styles.projectTitle}>{project.title}</ThemedText>
+                  <Pressable
+                    style={styles.projectTitleArea}
+                    onPress={() => setExpandedProjectId((current) => (current === project.id ? null : project.id))}>
+                    <ThemedText style={styles.projectTitle}>{project.title}</ThemedText>
+                    <ThemedText style={styles.projectMetaText}>
+                      {project.environment ?? 'Ambiente nao definido'} • {formatDate(project.estimatedDeliveryDate)}
+                    </ThemedText>
+                  </Pressable>
                   <View style={styles.badge}>
                     <ThemedText style={styles.badgeText}>{projectStatusLabel[project.status]}</ThemedText>
                   </View>
                 </View>
-                <ThemedText style={styles.itemText}>Cliente: {client?.fullName ?? 'Nao encontrado'}</ThemedText>
-                <ThemedText style={styles.itemText}>Ambiente: {project.environment ?? 'Nao definido'}</ThemedText>
-                <ThemedText style={styles.itemText}>Status: {projectStatusLabel[project.status]}</ThemedText>
-                <ThemedText style={styles.itemText}>Etapa atual: {getCurrentStage(project.status)}</ThemedText>
-                <ThemedText style={styles.itemText}>Prazo de entrega: {formatDate(project.estimatedDeliveryDate)}</ThemedText>
-                <ThemedText style={styles.itemText}>Progresso: {getProgressPercent(project.status)}%</ThemedText>
-                <ThemedText style={styles.itemText}>Valor: {formatCurrency(project.budgetAmountCents)}</ThemedText>
+                <View style={styles.cardSummaryBox}>
+                  <ThemedText style={styles.itemText}>Etapa atual: {getProjectCurrentStage(project)}</ThemedText>
+                  <ThemedText style={styles.itemText}>Valor: {formatCurrency(project.budgetAmountCents)}</ThemedText>
+                </View>
                 {(() => {
                   const sla = getProjectSla(project);
                   return (
@@ -494,22 +825,299 @@ export default function ProjetosScreen() {
                     </ThemedText>
                   );
                 })()}
-                <ThemedText style={styles.itemText}>Proxima acao: {getNextActionHint(project)}</ThemedText>
                 <ThemedText style={[styles.itemText, missingItems.length > 0 ? styles.warningText : styles.okText]}>
                   Material faltando: {missingItems.length > 0 ? missingItems.slice(0, 2).join(', ') : 'Nao'}
                 </ThemedText>
-
-                <Pressable
-                  style={styles.expandButton}
-                  onPress={() => setExpandedProjectId((current) => (current === project.id ? null : project.id))}>
-                  <ThemedText style={styles.expandButtonText}>
-                    {isExpanded ? 'Ocultar detalhes' : 'Ver detalhes'}
-                  </ThemedText>
-                </Pressable>
+                <View style={styles.cardDivider} />
 
                 {isExpanded ? (
                   <>
+                    <Pressable style={styles.expandButton} onPress={() => setExpandedProjectId(null)}>
+                      <ThemedText style={styles.expandButtonText}>Ocultar detalhes</ThemedText>
+                    </Pressable>
+                    <ThemedText style={styles.itemText}>Cliente: {client?.fullName ?? 'Nao encontrado'}</ThemedText>
+                    <ThemedText style={styles.itemText}>Status: {projectStatusLabel[project.status]}</ThemedText>
+                    <ThemedText style={styles.itemText}>Obra: {project.siteAddress ?? 'Nao informada'}</ThemedText>
+                    <ThemedText style={styles.itemText}>Prazo de entrega: {formatDate(project.estimatedDeliveryDate)}</ThemedText>
+                    <ThemedText style={styles.itemText}>Progresso: {getProgressPercent(project.status)}%</ThemedText>
+                    <ThemedText style={styles.itemText}>Proposta: {project.budgetTitle ?? project.title}</ThemedText>
+                    <ThemedText style={styles.itemText}>
+                      Valor base: {formatCurrency(project.budgetSubtotalCents)}
+                    </ThemedText>
+                    <ThemedText style={styles.itemText}>
+                      Itens da proposta: {project.budgetItems?.length ?? 0}
+                    </ThemedText>
+                    <ThemedText style={styles.itemText}>Proxima acao: {getNextActionHint(project)}</ThemedText>
                     <ThemedText style={styles.itemText}>Orcamento: {budgetStatusLabel[project.budgetStatus]}</ThemedText>
+                    <ThemedText
+                      style={[
+                        styles.itemText,
+                        getBudgetStatusTone(project.budgetStatus) === 'danger'
+                          ? styles.dangerText
+                          : getBudgetStatusTone(project.budgetStatus) === 'warning'
+                            ? styles.warningText
+                            : getBudgetStatusTone(project.budgetStatus) === 'ok'
+                              ? styles.okText
+                              : styles.neutralStrongText,
+                      ]}>
+                      Funil comercial: {budgetStatusLabel[project.budgetStatus]}
+                    </ThemedText>
+                    <ThemedText style={styles.itemText}>
+                      Enviado em: {formatDate(project.budgetSentAt)}
+                    </ThemedText>
+                    <ThemedText style={styles.itemText}>
+                      Visualizado em: {formatDate(project.budgetViewedAt)}
+                    </ThemedText>
+                    <ThemedText style={styles.itemText}>
+                      Valido ate: {formatDate(project.budgetExpiresAt)}
+                    </ThemedText>
+                    <ThemedText style={styles.itemText}>
+                      Aceite registrado: {formatDate(project.budgetApprovedAt)}
+                    </ThemedText>
+                    <ThemedText style={styles.itemText}>
+                      Aprovado por: {project.budgetApprovedByName?.trim() || 'Nao registrado'}
+                    </ThemedText>
+                    <ThemedText style={styles.itemText}>
+                      Canal: {project.budgetApprovedChannel ? budgetApprovalChannelLabel[project.budgetApprovedChannel] : 'Nao registrado'}
+                    </ThemedText>
+                    <ThemedText style={styles.itemText}>
+                      Validade da proposta: {project.budgetValidityDays ? `${project.budgetValidityDays} dias` : 'Nao definida'}
+                    </ThemedText>
+                    <ThemedText style={styles.itemText}>
+                      Condicoes: {project.budgetPaymentTerms?.trim() || 'Nao informadas'}
+                    </ThemedText>
+                    <ThemedText style={styles.itemText}>
+                      Desconto: {formatCurrency(project.budgetDiscountCents)}
+                    </ThemedText>
+                    <ThemedText style={styles.itemText}>
+                      Sinal: {formatCurrency(project.budgetDepositCents)}
+                    </ThemedText>
+                    <ThemedText style={styles.itemText}>
+                      Parcelamento:{' '}
+                      {project.budgetInstallmentCount && project.budgetInstallmentCount > 1
+                        ? `${project.budgetInstallmentCount}x`
+                        : 'Pagamento unico'}
+                    </ThemedText>
+                    <View style={styles.timelineWrap}>
+                      <ThemedText style={styles.blockTitle}>Etapas operacionais</ThemedText>
+                      <ThemedText style={styles.itemText}>
+                        Etapa atual: {getProjectStageEntries(project)[getProjectStageIndex(project)]?.label ?? 'Levantamento'}
+                      </ThemedText>
+                      <View style={styles.inlineActionRow}>
+                        <Pressable
+                          style={styles.actionButton}
+                          onPress={() => moveProjectToStage(project, 'back')}>
+                          <ThemedText style={styles.actionButtonText}>Voltar etapa</ThemedText>
+                        </Pressable>
+                        <Pressable
+                          style={styles.actionButton}
+                          onPress={() => moveProjectToStage(project, 'forward')}>
+                          <ThemedText style={styles.actionButtonText}>Avancar etapa</ThemedText>
+                        </Pressable>
+                      </View>
+                      {getProjectStageEntries(project).map((stage, index) => {
+                        const stageKey = `${project.id}:${stage.id}`;
+                        const isEditingStage = stageEditingKey === stageKey;
+                        const currentIndex = getProjectStageIndex(project);
+                        const isDone = index < currentIndex || !!stage.completedAt;
+                        const isCurrent = index === currentIndex;
+                        return (
+                          <View key={stageKey} style={styles.stageCard}>
+                            <ThemedText
+                              style={[
+                                styles.itemText,
+                                isDone
+                                  ? styles.okText
+                                  : isCurrent
+                                    ? styles.warningText
+                                    : styles.neutralStrongText,
+                              ]}>
+                              {isDone ? '[x]' : isCurrent ? '[>]' : '[ ]'} {stage.label}
+                            </ThemedText>
+                            <ThemedText style={styles.itemText}>
+                              Inicio: {formatDate(stage.startedAt)} | Fim: {formatDate(stage.completedAt)}
+                            </ThemedText>
+                            <ThemedText style={styles.itemText}>
+                              Responsavel: {stage.responsible?.trim() || 'Nao definido'}
+                            </ThemedText>
+                            <ThemedText style={styles.itemText}>
+                              Observacao: {stage.notes?.trim() || 'Sem observacoes'}
+                            </ThemedText>
+                            {isEditingStage ? (
+                              <>
+                                <TextInput
+                                  value={stageResponsibleDraft}
+                                  onChangeText={setStageResponsibleDraft}
+                                  placeholder="Responsavel da etapa"
+                                  placeholderTextColor={MUTED}
+                                  style={styles.input}
+                                />
+                                <TextInput
+                                  value={stageNotesDraft}
+                                  onChangeText={setStageNotesDraft}
+                                  placeholder="Observacoes da etapa"
+                                  placeholderTextColor={MUTED}
+                                  style={[styles.input, styles.notesInput]}
+                                  multiline
+                                />
+                                <View style={styles.inlineActionRow}>
+                                  <Pressable
+                                    style={styles.actionButton}
+                                    onPress={() => saveStageDetails(project, stage.id)}>
+                                    <ThemedText style={styles.actionButtonText}>Salvar etapa</ThemedText>
+                                  </Pressable>
+                                  <Pressable style={styles.actionButton} onPress={cancelEditingStage}>
+                                    <ThemedText style={styles.actionButtonText}>Cancelar</ThemedText>
+                                  </Pressable>
+                                </View>
+                              </>
+                            ) : (
+                              <Pressable
+                                style={styles.expandButton}
+                                onPress={() => startEditingStage(project.id, stage)}>
+                                <ThemedText style={styles.expandButtonText}>Editar etapa</ThemedText>
+                              </Pressable>
+                            )}
+                          </View>
+                        );
+                      })}
+                    </View>
+                    {project.budgetItems?.length ? (
+                      <View style={styles.checklistWrap}>
+                        <ThemedText style={styles.blockTitle}>Composicao da proposta</ThemedText>
+                        {project.budgetItems.map((item) => (
+                          <ThemedText key={item.id} style={styles.itemText}>
+                            {item.description}: {formatCurrency(item.amountCents)}
+                          </ThemedText>
+                        ))}
+                      </View>
+                    ) : null}
+                    <View style={styles.inlineActionRow}>
+                      <Pressable
+                        style={styles.actionButton}
+                        onPress={() =>
+                          updateProject(project.id, {
+                            budgetStatus: 'visualizado',
+                            budgetViewedAt: new Date().toISOString(),
+                            status:
+                              project.status === 'orcamento_enviado' ? 'aguardando_aprovacao' : project.status,
+                          })
+                        }>
+                        <ThemedText style={styles.actionButtonText}>Marcar visualizado</ThemedText>
+                      </Pressable>
+                      <Pressable
+                        style={styles.actionButton}
+                        onPress={() =>
+                          updateProject(project.id, {
+                            budgetStatus: 'negociacao',
+                            budgetNegotiationAt: new Date().toISOString(),
+                            status: 'aguardando_aprovacao',
+                          })
+                        }>
+                        <ThemedText style={styles.actionButtonText}>Negociacao</ThemedText>
+                      </Pressable>
+                      <Pressable
+                        style={styles.actionButton}
+                        onPress={() =>
+                          updateProject(project.id, {
+                            budgetStatus: 'reprovado',
+                            budgetRejectedAt: new Date().toISOString(),
+                            updatedAt: new Date().toISOString(),
+                          })
+                        }>
+                        <ThemedText style={styles.actionButtonText}>Recusar</ThemedText>
+                      </Pressable>
+                      <Pressable
+                        style={styles.actionButton}
+                        onPress={() =>
+                          updateProject(project.id, {
+                            budgetStatus: 'expirado',
+                          })
+                        }>
+                        <ThemedText style={styles.actionButtonText}>Expirar</ThemedText>
+                      </Pressable>
+                    </View>
+                    <View style={styles.afterSalesWrap}>
+                      <ThemedText style={styles.blockTitle}>Aceite do cliente</ThemedText>
+                      <TextInput
+                        value={approvalNameByProject[project.id] ?? project.budgetApprovedByName ?? client?.fullName ?? ''}
+                        onChangeText={(value) =>
+                          setApprovalNameByProject((current) => ({ ...current, [project.id]: value }))
+                        }
+                        placeholder="Nome de quem aprovou"
+                        placeholderTextColor={MUTED}
+                        style={styles.input}
+                      />
+                      <View style={styles.inlineActionRow}>
+                        {(['whatsapp', 'telefone', 'presencial', 'email'] as BudgetApprovalChannel[]).map((channel) => (
+                          <Pressable
+                            key={`${project.id}-${channel}`}
+                            style={[
+                              styles.actionButton,
+                              (approvalChannelByProject[project.id] ?? project.budgetApprovedChannel ?? 'whatsapp') ===
+                                channel && styles.filterButtonActive,
+                            ]}
+                            onPress={() =>
+                              setApprovalChannelByProject((current) => ({
+                                ...current,
+                                [project.id]: channel,
+                              }))
+                            }>
+                            <ThemedText style={styles.actionButtonText}>
+                              {budgetApprovalChannelLabel[channel]}
+                            </ThemedText>
+                          </Pressable>
+                        ))}
+                      </View>
+                      <TextInput
+                        value={approvalNotesByProject[project.id] ?? project.budgetApprovalNotes ?? ''}
+                        onChangeText={(value) =>
+                          setApprovalNotesByProject((current) => ({ ...current, [project.id]: value }))
+                        }
+                        placeholder="Observacao comercial do aceite"
+                        placeholderTextColor={MUTED}
+                        style={[styles.input, styles.notesInput]}
+                        multiline
+                      />
+                      <Pressable style={styles.expandButton} onPress={() => registerBudgetApproval(project)}>
+                        <ThemedText style={styles.expandButtonText}>Registrar aceite</ThemedText>
+                      </Pressable>
+                    </View>
+                    <View style={styles.timelineWrap}>
+                      <ThemedText style={styles.blockTitle}>Linha do tempo</ThemedText>
+                      {buildProjectTimeline({
+                        status: project.status,
+                        referenceDate: project.referenceDate ?? project.createdAt,
+                        estimatedDeliveryDate: project.estimatedDeliveryDate,
+                      }).map((stage) => (
+                        <View key={`${project.id}-${stage.id}`} style={styles.timelineRow}>
+                          <ThemedText
+                            style={[
+                              styles.timelineDot,
+                              stage.done
+                                ? styles.okText
+                                : stage.isOverdue
+                                  ? styles.dangerText
+                                  : stage.isCurrent
+                                    ? styles.warningText
+                                    : styles.neutralStrongText,
+                            ]}>
+                            {stage.done ? '[x]' : stage.isCurrent ? '[>]' : '[ ]'}
+                          </ThemedText>
+                          <ThemedText style={styles.itemText}>
+                            {stage.label}: {formatDate(stage.plannedAt)}
+                          </ThemedText>
+                        </View>
+                      ))}
+                    </View>
+                    <View style={styles.checklistWrap}>
+                      <ThemedText style={styles.blockTitle}>Template produtivo</ThemedText>
+                      {PRODUCTIVITY_TEMPLATE[inferProjectType(project)].map((item) => (
+                        <ThemedText key={`${project.id}-${item}`} style={styles.itemText}>
+                          [ ] {item}
+                        </ThemedText>
+                      ))}
+                    </View>
                     <View style={styles.checklistWrap}>
                       <ThemedText style={styles.blockTitle}>Checklist</ThemedText>
                       {productionChecklist.map((step, index) => {
@@ -578,6 +1186,40 @@ export default function ProjetosScreen() {
                         placeholderTextColor={MUTED}
                         style={styles.input}
                       />
+                      <View style={styles.inlineActionRow}>
+                        {(['baixa', 'media', 'alta'] as AfterSalesPriority[]).map((priority) => (
+                          <Pressable
+                            key={`${project.id}-${priority}`}
+                            style={[
+                              styles.actionButton,
+                              (afterSalesPriorityByProject[project.id] ?? 'media') === priority &&
+                                styles.filterButtonActive,
+                            ]}
+                            onPress={() =>
+                              setAfterSalesPriorityByProject((current) => ({
+                                ...current,
+                                [project.id]: priority,
+                              }))
+                            }>
+                            <ThemedText style={styles.actionButtonText}>
+                              Prioridade {afterSalesPriorityLabel[priority]}
+                            </ThemedText>
+                          </Pressable>
+                        ))}
+                      </View>
+                      <TextInput
+                        value={afterSalesDueDateByProject[project.id] ?? ''}
+                        onChangeText={(value) =>
+                          setAfterSalesDueDateByProject((current) => ({
+                            ...current,
+                            [project.id]: formatDateInput(value),
+                          }))
+                        }
+                        placeholder="Prazo SLA (DD/MM/AAAA)"
+                        placeholderTextColor={MUTED}
+                        keyboardType="number-pad"
+                        style={styles.input}
+                      />
                       <Pressable style={styles.expandButton} onPress={() => addAfterSalesCase(project)}>
                         <ThemedText style={styles.expandButtonText}>Registrar assistencia</ThemedText>
                       </Pressable>
@@ -585,6 +1227,25 @@ export default function ProjetosScreen() {
                       {(project.afterSalesCases ?? []).map((item) => (
                         <View key={item.id} style={styles.afterSalesCaseCard}>
                           <ThemedText style={styles.itemText}>{formatDate(item.openedAt)} - {afterSalesStatusLabel[item.status]}</ThemedText>
+                          <ThemedText style={styles.itemText}>
+                            Prioridade: {afterSalesPriorityLabel[item.priority ?? 'media']} • SLA:{' '}
+                            {item.dueAt ? formatDate(item.dueAt) : 'Nao definido'}
+                          </ThemedText>
+                          <ThemedText
+                            style={[
+                              styles.itemText,
+                              getAfterSalesSlaTone(item) === 'danger'
+                                ? styles.dangerText
+                                : getAfterSalesSlaTone(item) === 'warning'
+                                  ? styles.warningText
+                                  : styles.okText,
+                            ]}>
+                            {getAfterSalesSlaTone(item) === 'danger'
+                              ? 'SLA atrasado'
+                              : getAfterSalesSlaTone(item) === 'warning'
+                                ? 'SLA vence hoje'
+                                : 'SLA em dia'}
+                          </ThemedText>
                           <ThemedText style={styles.itemText}>{item.description}</ThemedText>
                           <View style={styles.inlineActionRow}>
                             <Pressable
@@ -607,6 +1268,9 @@ export default function ProjetosScreen() {
 
                     <View style={styles.notesWrap}>
                       <ThemedText style={styles.blockTitle}>Observacoes</ThemedText>
+                      {project.budgetNotes?.trim() ? (
+                        <ThemedText style={styles.itemText}>Proposta: {project.budgetNotes}</ThemedText>
+                      ) : null}
                       {isEditingLocal ? (
                         <>
                           <TextInput
@@ -648,22 +1312,12 @@ export default function ProjetosScreen() {
                 <View style={styles.actionsRow}>
                   <Pressable
                     style={styles.actionButton}
-                    onPress={() =>
-                      updateProject(project.id, {
-                        budgetStatus: 'aprovado',
-                        status: 'aprovado',
-                        budgetApprovedAt: new Date().toISOString(),
-                      })
-                    }>
-                    <ThemedText style={styles.actionButtonText}>Aprovar</ThemedText>
+                    onPress={() => registerBudgetApproval(project)}>
+                    <ThemedText style={styles.actionButtonText}>Registrar aceite</ThemedText>
                   </Pressable>
                   <Pressable
                     style={styles.actionButton}
-                    onPress={() =>
-                      updateProject(project.id, {
-                        status: 'em_producao',
-                      })
-                    }>
+                    onPress={() => startProductionWithStockCheck(project)}>
                     <ThemedText style={styles.actionButtonText}>Produzir</ThemedText>
                   </Pressable>
                   <Pressable
@@ -671,16 +1325,26 @@ export default function ProjetosScreen() {
                     onPress={() =>
                       updateProject(project.id, {
                         status: 'entregue',
+                        currentStageId: 'entrega',
+                        currentStage: 'Entrega',
                         actualDeliveryDate: new Date().toISOString(),
+                        stageEntries: getProjectStageEntries(project).map((stage) => ({
+                          ...stage,
+                          startedAt: stage.startedAt ?? new Date().toISOString(),
+                          completedAt: stage.completedAt ?? new Date().toISOString(),
+                        })),
                       })
                     }>
                     <ThemedText style={styles.actionButtonText}>Entregar</ThemedText>
                   </Pressable>
                 </View>
+                <ThemedText style={styles.projectFooterHint}>
+                  {isExpanded ? 'Fim deste projeto' : 'Toque no nome para abrir somente este projeto'}
+                </ThemedText>
               </ThemedView>
             );
           })}
-          {visibleProjects.length === 0 ? (
+          {orderedProjects.length === 0 ? (
             <ThemedView style={styles.emptyState}>
               <ThemedText style={styles.emptyStateTitle}>Nenhum projeto encontrado</ThemedText>
               <ThemedText style={styles.emptyStateText}>
@@ -815,12 +1479,35 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     padding: 12,
     gap: 6,
-    backgroundColor: BG,
+    marginBottom: 12,
+    backgroundColor: '#EEF1F5',
+    borderWidth: 1,
+    borderColor: '#D3DAE2',
     shadowColor: SHADOW_DARK,
     shadowOpacity: 1,
     shadowRadius: 7,
     shadowOffset: { width: 5, height: 5 },
     elevation: 3,
+  },
+  cardExpanded: {
+    borderColor: '#BCC6D2',
+    shadowRadius: 9,
+    shadowOffset: { width: 6, height: 6 },
+    elevation: 5,
+  },
+  cardHeaderStrip: {
+    marginBottom: 4,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    backgroundColor: '#DDE2E8',
+    borderWidth: 1,
+    borderColor: '#CDD3DA',
+  },
+  cardHeaderStripText: {
+    color: TEXT,
+    fontSize: 12,
+    fontWeight: '800',
   },
   row: {
     flexDirection: 'row',
@@ -828,11 +1515,28 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 10,
   },
+  cardSummaryBox: {
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    backgroundColor: '#EDF0F4',
+    borderWidth: 1,
+    borderColor: '#D8DEE6',
+    gap: 2,
+  },
+  projectTitleArea: {
+    flex: 1,
+    gap: 2,
+  },
   projectTitle: {
     color: TEXT,
     fontWeight: '800',
     fontSize: 17,
-    flex: 1,
+  },
+  projectMetaText: {
+    color: MUTED,
+    fontSize: 12,
+    fontWeight: '600',
   },
   badge: {
     borderWidth: 1,
@@ -849,6 +1553,22 @@ const styles = StyleSheet.create({
   },
   itemText: {
     color: MUTED,
+  },
+  cardDivider: {
+    marginTop: 4,
+    marginBottom: 2,
+    borderTopWidth: 1,
+    borderTopColor: '#D3DAE2',
+  },
+  projectFooterHint: {
+    marginTop: 4,
+    paddingTop: 6,
+    borderTopWidth: 1,
+    borderTopColor: '#D8DEE6',
+    color: MUTED,
+    fontSize: 11,
+    fontWeight: '700',
+    textAlign: 'center',
   },
   warningText: {
     color: '#B45309',
@@ -909,6 +1629,27 @@ const styles = StyleSheet.create({
     color: TEXT,
     fontWeight: '800',
     fontSize: 13,
+  },
+  timelineWrap: {
+    marginTop: 4,
+    gap: 3,
+  },
+  timelineRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  stageCard: {
+    borderWidth: 1,
+    borderColor: '#CDD3DA',
+    borderRadius: 10,
+    padding: 8,
+    gap: 4,
+    backgroundColor: '#EDF0F4',
+  },
+  timelineDot: {
+    minWidth: 24,
+    fontWeight: '800',
   },
   checklistWrap: {
     marginTop: 4,
@@ -1046,3 +1787,4 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
 });
+

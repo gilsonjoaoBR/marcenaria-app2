@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useEffect, useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { useRouter } from 'expo-router';
 
@@ -60,15 +61,44 @@ const SOFT_TEXT = '#2C333A';
 const SOFT_MUTED = '#6E7984';
 const SOFT_SHADOW_DARK = '#C5CBD3';
 const SOFT_SHADOW_LIGHT = '#FAFCFF';
+const HOME_INSIGHTS_VISIBILITY_KEY = '@marcenaria_app:home_insights_visible';
 
 export default function HomeScreen() {
   const router = useRouter();
-  const [isInsightsVisible, setIsInsightsVisible] = useState(true);
+  const [isInsightsVisible, setIsInsightsVisible] = useState(false);
   const { appointments, projects, stockItems, stockMovements, clients, inventorySessions } = useAppStore();
 
-  const pendingBudgets = projects.filter((project) => project.budgetStatus === 'enviado').length;
+  useEffect(() => {
+    const loadVisibilityPreference = async () => {
+      try {
+        const raw = await AsyncStorage.getItem(HOME_INSIGHTS_VISIBILITY_KEY);
+        if (raw == null) return;
+        setIsInsightsVisible(raw === 'true');
+      } catch {
+        // Mantem o default fechado se falhar leitura local.
+      }
+    };
+
+    loadVisibilityPreference();
+  }, []);
+
+  const toggleInsightsVisibility = async () => {
+    const nextValue = !isInsightsVisible;
+    setIsInsightsVisible(nextValue);
+    try {
+      await AsyncStorage.setItem(HOME_INSIGHTS_VISIBILITY_KEY, String(nextValue));
+    } catch {
+      // Nao interrompe a UI se a persistencia falhar.
+    }
+  };
+
+  const pendingBudgets = projects.filter((project) =>
+    ['enviado', 'visualizado', 'negociacao'].includes(project.budgetStatus)
+  ).length;
   const approvedBudgets = projects.filter((project) => project.budgetStatus === 'aprovado').length;
-  const rejectedBudgets = projects.filter((project) => project.budgetStatus === 'reprovado').length;
+  const rejectedBudgets = projects.filter((project) =>
+    ['reprovado', 'expirado'].includes(project.budgetStatus)
+  ).length;
   const budgetsInPipeline = pendingBudgets + approvedBudgets + rejectedBudgets;
   const approvalRate =
     budgetsInPipeline > 0 ? Math.round((approvedBudgets / budgetsInPipeline) * 100) : 0;
@@ -95,6 +125,26 @@ export default function HomeScreen() {
   const activeProjects = projects.filter(
     (project) => project.status !== 'entregue' && project.status !== 'cancelado'
   );
+  const deliveredProjects = projects.filter(
+    (project) => project.status === 'entregue' && project.actualDeliveryDate
+  );
+  const avgDeliveryDays = deliveredProjects.length
+    ? Math.round(
+        deliveredProjects.reduce((acc, project) => {
+          const start = new Date(project.createdAt).getTime();
+          const end = new Date(project.actualDeliveryDate as string).getTime();
+          if (Number.isNaN(start) || Number.isNaN(end) || end < start) return acc;
+          return acc + Math.ceil((end - start) / (1000 * 60 * 60 * 24));
+        }, 0) / deliveredProjects.length
+      )
+    : 0;
+  const delayedDeliveries = deliveredProjects.filter((project) => {
+    if (!project.estimatedDeliveryDate || !project.actualDeliveryDate) return false;
+    return new Date(project.actualDeliveryDate).getTime() > new Date(project.estimatedDeliveryDate).getTime();
+  }).length;
+  const delayRate = deliveredProjects.length
+    ? Math.round((delayedDeliveries / deliveredProjects.length) * 100)
+    : 0;
   const inProduction = activeProjects.filter((project) => project.status === 'em_producao').length;
   const nearDue = activeProjects.filter((project) => isProjectNearDue(project.estimatedDeliveryDate)).length;
   const overdue = activeProjects.filter((project) => isProjectOverdue(project.estimatedDeliveryDate)).length;
@@ -240,7 +290,7 @@ export default function HomeScreen() {
             </View>
             <Pressable
               style={styles.eyeButton}
-              onPress={() => setIsInsightsVisible((current) => !current)}>
+              onPress={toggleInsightsVisibility}>
               <IconSymbol name={isInsightsVisible ? 'eye.fill' : 'eye.slash.fill'} size={18} color={SOFT_TEXT} />
             </Pressable>
           </View>
@@ -275,6 +325,9 @@ export default function HomeScreen() {
                 </Pressable>
               ))}
             </View>
+            <ThemedText style={styles.kpiHint}>
+              Prazo medio entrega: {avgDeliveryDays || 0}d • Atraso: {delayRate}%
+            </ThemedText>
           </View>
         ) : null}
         {isInsightsVisible ? (
@@ -489,6 +542,11 @@ const styles = StyleSheet.create({
     color: SOFT_TEXT,
     fontWeight: '700',
     fontSize: 12,
+  },
+  kpiHint: {
+    color: SOFT_MUTED,
+    fontSize: 11,
+    textAlign: 'center',
   },
   operationWrap: {
     borderRadius: 14,

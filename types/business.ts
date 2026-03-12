@@ -16,14 +16,50 @@ export type ProjectStatus =
 
 export type AppointmentStatus = 'agendado' | 'realizado' | 'cancelado';
 
-export type BudgetStatus = 'rascunho' | 'enviado' | 'aprovado' | 'reprovado' | 'expirado';
+export type BudgetStatus =
+  | 'rascunho'
+  | 'enviado'
+  | 'visualizado'
+  | 'negociacao'
+  | 'aprovado'
+  | 'reprovado'
+  | 'expirado';
 export type AfterSalesStatus = 'aberto' | 'em_atendimento' | 'resolvido';
+export type AfterSalesPriority = 'baixa' | 'media' | 'alta';
 
 export type StockMovementType = 'entrada' | 'saida' | 'reserva' | 'ajuste';
 export type StockItemCategory = 'material' | 'ferragem' | 'insumo' | 'ferramenta' | 'equipamento';
 export type StockConsumableStatus = 'ok' | 'estoque_baixo' | 'em_falta' | 'reservado';
 export type StockAssetStatus = 'disponivel' | 'em_uso' | 'em_manutencao' | 'danificado' | 'inativo';
 export type InventorySessionStatus = 'em_andamento' | 'finalizado';
+export type BudgetCatalogItemType = 'produto' | 'servico';
+export type BudgetApprovalChannel = 'whatsapp' | 'telefone' | 'presencial' | 'email';
+export type ProjectStageId = 'levantamento' | 'orcamento' | 'aprovacao' | 'producao' | 'instalacao' | 'entrega';
+
+export interface BudgetLineItem {
+  id: Id;
+  description: string;
+  amountCents: number;
+}
+
+export interface BudgetCatalogItem {
+  id: Id;
+  title: string;
+  type: BudgetCatalogItemType;
+  defaultAmountCents: number;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectStageEntry {
+  id: ProjectStageId;
+  label: string;
+  startedAt?: string;
+  completedAt?: string;
+  responsible?: string;
+  notes?: string;
+}
 
 export interface Client {
   id: Id;
@@ -37,6 +73,9 @@ export interface Client {
   lastContactAt?: string;
   nextAction?: string;
   nextActionAt?: string;
+  nextActionAuto?: boolean;
+  nextActionAutoStep?: 'd1' | 'd3' | 'd7';
+  nextActionAutoAnchorAt?: string;
   documentType?: string;
   documentNumber?: string;
   cpf?: string;
@@ -62,9 +101,11 @@ export interface Appointment {
   scheduledAt: string;
   durationMinutes: number;
   address: string;
+  environment?: string;
   contactName: string;
   contactPhone: string;
   notes?: string;
+  attachments?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -72,14 +113,38 @@ export interface Appointment {
 export interface Project {
   id: Id;
   clientId: Id;
+  appointmentId?: Id;
   title: string;
   description?: string;
+  projectType?: 'cozinha' | 'quarto' | 'banheiro' | 'home_office' | 'outro';
+  currentStage?: string;
+  currentStageId?: ProjectStageId;
+  stageEntries?: ProjectStageEntry[];
+  siteAddress?: string;
+  responsible?: string;
+  referenceDate?: string;
   environment?: string;
   status: ProjectStatus;
   budgetStatus: BudgetStatus;
+  budgetTitle?: string;
+  budgetSubtotalCents?: number;
   budgetAmountCents?: number;
+  budgetItems?: BudgetLineItem[];
+  budgetDiscountCents?: number;
+  budgetDepositCents?: number;
+  budgetInstallmentCount?: number;
+  budgetValidityDays?: number;
+  budgetPaymentTerms?: string;
+  budgetNotes?: string;
   budgetSentAt?: string;
+  budgetViewedAt?: string;
+  budgetNegotiationAt?: string;
+  budgetExpiresAt?: string;
+  budgetRejectedAt?: string;
   budgetApprovedAt?: string;
+  budgetApprovedByName?: string;
+  budgetApprovedChannel?: BudgetApprovalChannel;
+  budgetApprovalNotes?: string;
   estimatedDeliveryDate?: string;
   actualDeliveryDate?: string;
   deliveryTermSignedAt?: string;
@@ -94,6 +159,8 @@ export interface Project {
     id: Id;
     openedAt: string;
     status: AfterSalesStatus;
+    priority?: AfterSalesPriority;
+    dueAt?: string;
     description: string;
   }[];
   notes?: string;
