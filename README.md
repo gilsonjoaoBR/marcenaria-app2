@@ -1,5 +1,9 @@
 # Marcenaria Pro
 
+<p align="center">
+  <img src="./assets/images/logo-marcenaria.png" alt="Logo Marcenaria Pro" width="180" />
+</p>
+
 Aplicativo de apoio à operação diária de uma marcenaria, desenvolvido para centralizar **clientes, agenda, projetos, orçamentos e estoque** em uma única interface.
 
 [![Expo](https://img.shields.io/badge/Expo-54-000020?logo=expo&logoColor=white)](https://expo.dev/)
